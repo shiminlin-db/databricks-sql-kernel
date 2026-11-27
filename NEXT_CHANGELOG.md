@@ -20,6 +20,9 @@ changes go in their respective binding's NEXT_CHANGELOG.
   `kernel_session_config_set_port` connect to `host:port`, so bindings no longer
   build it into the host. A non-default port is rejected with `InvalidArgument`
   if the host has credentials, a path, query or fragment.
+- Configure the Arrow result LZ4 session default with `ResultConfig.lz4_compression_enabled`
+  (client config key `lz4_compression_enabled`) and override it with `StatementSpec::lz4_compression`.
+  ADBC exposes the default through `adbc.databricks.enable_query_result_lz4_compression`.
 
 ### Changed
 
