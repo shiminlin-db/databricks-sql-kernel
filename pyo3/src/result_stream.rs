@@ -40,6 +40,41 @@ struct ResultStreamInner {
     exhausted: bool,
 }
 
+/// Outcome of `complete_volume_operation`.
+#[pyclass(eq, skip_from_py_object)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeCompletion {
+    NotVolume,
+    NeedsInputStream,
+    Completed,
+}
+
+pub(crate) fn complete_volume(
+    py: Python<'_>,
+    runtime: &KernelRuntime,
+    stream: &mut KResultStream,
+    allowed_paths: Vec<String>,
+    remove_not_found_is_success: bool,
+    input_bytes: Option<Vec<u8>>,
+) -> PyResult<VolumeCompletion> {
+    let options = databricks_sql_kernel::VolumeOptions::new(
+        allowed_paths.into_iter().map(Into::into).collect(),
+        remove_not_found_is_success,
+    );
+    let outcome = run_kernel_interruptible!(
+        py,
+        runtime,
+        stream.complete_volume_operation(&options, input_bytes)
+    )?;
+    Ok(match outcome {
+        databricks_sql_kernel::VolumeCompletion::NotVolume => VolumeCompletion::NotVolume,
+        databricks_sql_kernel::VolumeCompletion::NeedsInputStream => {
+            VolumeCompletion::NeedsInputStream
+        }
+        databricks_sql_kernel::VolumeCompletion::Completed => VolumeCompletion::Completed,
+    })
+}
+
 impl ResultStream {
     pub(crate) fn new(stream: KResultStream, runtime: Arc<KernelRuntime>) -> Self {
         let schema = stream.schema();
@@ -78,6 +113,33 @@ impl ResultStream {
                 Ok(None)
             }
         }
+    }
+
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    #[getter]
+    fn is_volume_operation(&self) -> PyResult<bool> {
+        Ok(alive!(self, "ResultStream").stream.is_volume_operation())
+    }
+
+    /// Run the Volume file transfer before fetching. `input_bytes` is the
+    /// upload for a PUT that returned `NeedsInputStream`.
+    #[pyo3(signature = (allowed_paths, remove_not_found_is_success, input_bytes=None))]
+    fn complete_volume_operation(
+        &mut self,
+        py: Python<'_>,
+        allowed_paths: Vec<String>,
+        remove_not_found_is_success: bool,
+        input_bytes: Option<Vec<u8>>,
+    ) -> PyResult<VolumeCompletion> {
+        let inner = alive_mut!(self, "ResultStream");
+        complete_volume(
+            py,
+            &inner.runtime,
+            &mut inner.stream,
+            allowed_paths,
+            remove_not_found_is_success,
+            input_bytes,
+        )
     }
 
     /// Drain the full result and return a single `pyarrow.Table`.

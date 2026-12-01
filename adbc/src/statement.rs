@@ -37,6 +37,7 @@ const QUERY_TAGS_OPTION: &str = "adbc.databricks.statement.query_tags";
 const CLIENT_TIMEOUT_OPTION: &str = "adbc.databricks.statement.client_timeout_ms";
 const QUERY_TIMEOUT_OPTION: &str = "adbc.apache.statement.query_timeout_s";
 const ENABLE_DIRECT_RESULTS_OPTION: &str = "adbc.databricks.enable_direct_results";
+const STAGING_ALLOWED_PATHS_OPTION: &str = "adbc.databricks.statement.staging_allowed_local_paths";
 const ROW_LIMIT_OPTION: &str = "adbc.databricks.statement.row_limit";
 const ROWS_FETCHED_PER_BLOCK_OPTION: &str = "adbc.databricks.statement.rows_fetched_per_block";
 const SERVER_TIMEOUT_OPTION: &str = "adbc.databricks.statement.timeout_seconds";
@@ -77,6 +78,7 @@ pub struct Statement {
     prepared: bool,
     client_timeout: Option<Duration>,
     enable_direct_results: bool,
+    volume_options: Option<kernel::VolumeOptions>,
     rows_fetched_per_block: Option<usize>,
     generation: Arc<AtomicU64>,
     current_cancellation: Arc<AtomicBool>,
@@ -161,11 +163,16 @@ impl SubmittedStatement<'_> {
             .executed
             .take()
             .ok_or_else(|| adbc_error("submitted statement was consumed", Status::InvalidState))?;
-        let stream = self
+        let mut stream = self
             .statement
             .runtime
             .block_on_safe(executed.await_result())
             .map_err(map_kernel_error)?;
+        complete_volume(
+            &self.statement.runtime,
+            &mut stream,
+            self.statement.volume_options.as_ref(),
+        )?;
         let reader: Box<dyn RecordBatchReader + Send> = Box::new(AsyncKernelReader::new(
             Arc::clone(&self.statement.runtime),
             executed,
@@ -188,11 +195,16 @@ impl SubmittedStatement<'_> {
             .executed
             .take()
             .ok_or_else(|| adbc_error("submitted statement was consumed", Status::InvalidState))?;
-        let stream = self
+        let mut stream = self
             .statement
             .runtime
             .block_on_safe(executed.fetch_result())
             .map_err(map_kernel_error)?;
+        complete_volume(
+            &self.statement.runtime,
+            &mut stream,
+            self.statement.volume_options.as_ref(),
+        )?;
         let reader: Box<dyn RecordBatchReader + Send> = Box::new(AsyncKernelReader::new(
             Arc::clone(&self.statement.runtime),
             executed,
@@ -339,6 +351,7 @@ impl Statement {
             prepared: false,
             client_timeout: None,
             enable_direct_results: true,
+            volume_options: None,
             rows_fetched_per_block: None,
             generation: Arc::new(AtomicU64::new(0)),
             current_cancellation: Arc::new(AtomicBool::new(false)),
@@ -392,10 +405,17 @@ impl Statement {
             )),
         };
         self.blocking_execute.store(false, Ordering::Release);
-        match result {
-            Some(result) => result.map_err(map_kernel_error),
-            None => Err(adbc_error("operation was cancelled", Status::Cancelled)),
-        }
+        drop(inner);
+        let mut executed = match result {
+            Some(result) => result.map_err(map_kernel_error)?,
+            None => return Err(adbc_error("operation was cancelled", Status::Cancelled)),
+        };
+        complete_volume(
+            &self.runtime,
+            executed.result_stream_mut(),
+            self.volume_options.as_ref(),
+        )?;
+        Ok(executed)
     }
 
     fn execute_async_inner(
@@ -444,7 +464,9 @@ impl Statement {
             None => Err(adbc_error("operation was cancelled", Status::Cancelled)),
         };
         self.blocking_execute.store(false, Ordering::Release);
-        result
+        let (executed, mut stream) = result?;
+        complete_volume(&self.runtime, &mut stream, self.volume_options.as_ref())?;
+        Ok((executed, stream))
     }
 
     fn invalidate_results(&self) {
@@ -472,6 +494,17 @@ impl Statement {
         match key {
             ENABLE_DIRECT_RESULTS_OPTION => {
                 self.enable_direct_results = expect_bool_string(value, key)?;
+                Ok(())
+            }
+            STAGING_ALLOWED_PATHS_OPTION => {
+                let roots: Option<Vec<std::path::PathBuf>> =
+                    serde_json::from_str(&expect_string(value, key)?).map_err(|_| {
+                        adbc_error(
+                            format!("{key} expects a JSON array of strings or null"),
+                            Status::InvalidArguments,
+                        )
+                    })?;
+                self.volume_options = roots.map(|roots| kernel::VolumeOptions::new(roots, true));
                 Ok(())
             }
             IS_METADATA_COMMAND_OPTION => {
@@ -585,6 +618,13 @@ impl Statement {
     fn get_other_string(&self, key: &str) -> Result<String> {
         match key {
             ENABLE_DIRECT_RESULTS_OPTION => Ok(self.enable_direct_results.to_string()),
+            STAGING_ALLOWED_PATHS_OPTION => self
+                .volume_options
+                .as_ref()
+                .map(|options| {
+                    serde_json::to_string(&options.allowed_paths).expect("paths serialize")
+                })
+                .ok_or_else(|| option_not_found("statement string", key)),
             IS_METADATA_COMMAND_OPTION => Ok(self.metadata_options.enabled.to_string()),
             METADATA_CATALOG_OPTION => metadata_string_option(
                 self.metadata_options.catalog.as_ref(),
@@ -825,6 +865,7 @@ impl adbc_core::Statement for Statement {
             &row,
             self.parameter_style,
             self.client_timeout,
+            self.volume_options.as_ref(),
         )?;
         let expected_generation = self.generation.load(Ordering::Acquire);
         let reader: Box<dyn RecordBatchReader + Send> = Box::new(SequenceReader::new(
@@ -835,6 +876,7 @@ impl adbc_core::Statement for Statement {
             base_spec,
             self.parameter_style,
             self.client_timeout,
+            self.volume_options.clone(),
             rows,
             executed,
             connection_operation,
@@ -851,6 +893,7 @@ impl adbc_core::Statement for Statement {
         let Some(binding) = self.binding.take() else {
             if !self.enable_direct_results {
                 let (executed, stream) = self.execute_async_inner()?;
+                require_volume_options(stream.is_volume_operation(), self.volume_options.as_ref())?;
                 let count = executed.num_modified_rows();
                 drop(stream);
                 self.runtime
@@ -859,6 +902,10 @@ impl adbc_core::Statement for Statement {
                 return Ok(count);
             }
             let executed = self.execute_inner()?;
+            require_volume_options(
+                executed.result_stream().is_volume_operation(),
+                self.volume_options.as_ref(),
+            )?;
             let count = executed.num_modified_rows();
             self.runtime
                 .block_on_safe(executed.close())
@@ -888,7 +935,15 @@ impl adbc_core::Statement for Statement {
                 &row,
                 self.parameter_style,
                 self.client_timeout,
-            ) {
+                self.volume_options.as_ref(),
+            )
+            .and_then(|executed| {
+                require_volume_options(
+                    executed.result_stream().is_volume_operation(),
+                    self.volume_options.as_ref(),
+                )?;
+                Ok(executed)
+            }) {
                 Ok(executed) => executed,
                 Err(mut error) => {
                     row_index += 1;
@@ -1123,6 +1178,7 @@ pub(crate) fn execute_bound_row(
     row: &RecordBatch,
     style: ParameterStyle,
     client_timeout: Option<Duration>,
+    volume_options: Option<&kernel::VolumeOptions>,
 ) -> Result<kernel::ExecutedStatement> {
     let parameters = convert_binding(row, style)?;
     let mut inner = inner
@@ -1164,11 +1220,47 @@ pub(crate) fn execute_bound_row(
             .spec()
             .param_raw(parameter.name, parameter.param_type, parameter.value);
     }
-    match client_timeout {
+    let mut executed = match client_timeout {
         Some(timeout) => runtime.block_on_safe(inner.execute_with_timeout(timeout)),
         None => runtime.block_on_safe(inner.execute()),
     }
-    .map_err(map_kernel_error)
+    .map_err(map_kernel_error)?;
+    drop(inner);
+    complete_volume(runtime, executed.result_stream_mut(), volume_options)?;
+    Ok(executed)
+}
+
+/// Runs the Volume transfer when the statement set the staging option;
+/// without it the caller receives the server's instruction row.
+fn complete_volume(
+    runtime: &RuntimeHandle,
+    stream: &mut kernel::ResultStream,
+    options: Option<&kernel::VolumeOptions>,
+) -> Result<()> {
+    let Some(options) = options else {
+        return Ok(());
+    };
+    match runtime
+        .block_on_safe(stream.complete_volume_operation(options, None))
+        .map_err(map_kernel_error)?
+    {
+        kernel::VolumeCompletion::NeedsInputStream => {
+            Err(unsupported("Volume PUT from an input stream"))
+        }
+        kernel::VolumeCompletion::Completed | kernel::VolumeCompletion::NotVolume => Ok(()),
+    }
+}
+
+/// `execute_update` returns no rows, so a Volume statement it could not
+/// complete would otherwise read as success.
+fn require_volume_options(marked: bool, options: Option<&kernel::VolumeOptions>) -> Result<()> {
+    if marked && options.is_none() {
+        return Err(adbc_error(
+            format!("execute_update on a Volume PUT, GET or REMOVE requires {STAGING_ALLOWED_PATHS_OPTION}"),
+            Status::InvalidState,
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1461,6 +1553,160 @@ mod tests {
     use super::*;
     use arrow_array::{BinaryArray, Int64Array, LargeBinaryArray, StringArray};
     use arrow_schema::{DataType, Field};
+
+    #[test]
+    fn staging_option_completes_volume_statements_on_every_execution_path() {
+        use adbc_core::options::OptionDatabase;
+        use adbc_core::{
+            Connection as _, Database as _, Driver as _, Optionable as _, Statement as _,
+        };
+        use base64::Engine as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let runtime = RuntimeHandle::create().unwrap();
+        let server = runtime.block_on_safe(MockServer::start());
+        let values = [
+            "REMOVE".to_owned(),
+            format!("{}/object", server.uri()),
+            "{}".into(),
+            String::new(),
+        ];
+        let names = ["operation", "presignedUrl", "headers", "localFile"];
+        let batch =
+            RecordBatch::try_from_iter(names.into_iter().zip(values).map(|(name, value)| {
+                (
+                    name,
+                    Arc::new(StringArray::from(vec![value])) as arrow_array::ArrayRef,
+                )
+            }))
+            .unwrap();
+        let mut ipc = Vec::new();
+        let mut writer =
+            arrow_ipc::writer::StreamWriter::try_new(&mut ipc, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        let columns: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(position, name)| serde_json::json!({"name": name, "type_name": "STRING", "type_text": "STRING", "position": position}))
+            .collect();
+        let response = serde_json::json!({
+            "statement_id": "stmt-volume",
+            "status": {"state": "SUCCEEDED"},
+            "manifest": {"is_volume_operation": true, "format": "ARROW_STREAM", "schema": {"column_count": 4, "columns": columns}, "total_chunk_count": 1, "total_row_count": 1},
+            "result": {"chunk_index": 0, "row_offset": 0, "row_count": 1, "attachment": base64::engine::general_purpose::STANDARD.encode(&ipc)},
+        })
+        .to_string();
+        runtime.block_on_safe(async {
+            for (verb, route, body) in [
+                (
+                    "POST",
+                    "/api/2.0/sql/warehouses/test_wh/sessions",
+                    r#"{"session_id":"sess-test"}"#.to_owned(),
+                ),
+                ("POST", "/api/2.0/sql/statements", response.clone()),
+                ("GET", "/api/2.0/sql/statements/stmt-volume", response),
+            ] {
+                Mock::given(method(verb))
+                    .and(path(route))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(method("DELETE"))
+                .and(path("/object"))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(4)
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .mount(&server)
+                .await;
+        });
+        let database = crate::Driver
+            .new_database_with_opts([
+                (OptionDatabase::Uri, server.uri().into()),
+                (
+                    OptionDatabase::Other(crate::config::HTTP_PATH.into()),
+                    "/sql/1.0/warehouses/test_wh".into(),
+                ),
+                (
+                    OptionDatabase::Other(crate::config::ACCESS_TOKEN.into()),
+                    "secret".into(),
+                ),
+            ])
+            .unwrap();
+        let mut connection = database.new_connection().unwrap();
+        // (direct results, bound row, staging option set)
+        for (direct, bound, staging) in [
+            (true, false, true),
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+            (false, false, false),
+        ] {
+            let mut statement = connection.new_statement().unwrap();
+            statement
+                .set_sql_query("REMOVE '/Volumes/main/default/files/file'")
+                .unwrap();
+            statement
+                .set_option(
+                    OptionStatement::Other(ENABLE_DIRECT_RESULTS_OPTION.into()),
+                    direct.to_string().into(),
+                )
+                .unwrap();
+            if bound {
+                statement
+                    .bind(
+                        RecordBatch::try_from_iter([(
+                            "p",
+                            Arc::new(Int64Array::from(vec![1])) as arrow_array::ArrayRef,
+                        )])
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+            if staging {
+                statement
+                    .set_option(
+                        OptionStatement::Other(STAGING_ALLOWED_PATHS_OPTION.into()),
+                        "[]".into(),
+                    )
+                    .unwrap();
+            }
+            match statement.execute_update() {
+                Ok(_) => assert!(staging),
+                Err(error) => {
+                    assert!(!staging);
+                    assert_eq!(error.status, Status::InvalidState);
+                }
+            }
+        }
+        let mut statement = connection.new_statement().unwrap();
+        statement
+            .set_sql_query("REMOVE '/Volumes/main/default/files/file'")
+            .unwrap();
+        statement
+            .set_option(
+                OptionStatement::Other(STAGING_ALLOWED_PATHS_OPTION.into()),
+                "[]".into(),
+            )
+            .unwrap();
+        assert_eq!(
+            statement
+                .execute()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .num_rows(),
+            1
+        );
+        runtime.block_on_safe(server.verify());
+    }
 
     fn batch(rows: usize) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![

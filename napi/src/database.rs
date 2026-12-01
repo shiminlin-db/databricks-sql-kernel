@@ -466,7 +466,8 @@ pub struct ConnectionOptions {
     /// long a single HTTP round-trip may block waiting on the server
     /// before the request errors out. Maps onto the kernel
     /// [`HttpConfig::request_timeout`] (the internal reqwest
-    /// `Client::timeout`).
+    /// `Client::timeout`). It is also the idle limit for Volume file
+    /// transfers, where `0` sets no limit; omitted keeps the 15-minute default.
     ///
     /// Omitted ⇒ kernel default (120 000 ms / 120 s). Napi-rs
     /// serialises `u32` as JS `number`; the largest representable value
@@ -681,7 +682,9 @@ fn build_http_config(options: &mut ConnectionOptions) -> HttpConfig {
     // `request_timeout` (the reqwest `Client::timeout`). Omitted ⇒ kernel
     // default (120 s).
     if let Some(ms) = options.socket_timeout_ms {
-        http.request_timeout = std::time::Duration::from_millis(u64::from(ms));
+        let timeout = std::time::Duration::from_millis(u64::from(ms));
+        http.request_timeout = timeout;
+        http.storage_read_timeout = (ms != 0).then_some(timeout);
     }
     http
 }
@@ -931,6 +934,21 @@ mod tests {
 
     /// Minimal options with only the required transport fields set;
     /// auth fields default to "absent" so each test sets what it needs.
+    #[test]
+    fn socket_timeout_also_limits_volume_transfers() {
+        use std::time::Duration;
+        for (socket_timeout_ms, storage) in [
+            (None, Some(Duration::from_secs(900))),
+            (Some(0), None),
+            (Some(1500), Some(Duration::from_millis(1500))),
+        ] {
+            let mut options = base();
+            options.socket_timeout_ms = socket_timeout_ms;
+            let http = build_http_config(&mut options);
+            assert_eq!(http.storage_read_timeout, storage, "{socket_timeout_ms:?}");
+        }
+    }
+
     fn base() -> ConnectionOptions {
         ConnectionOptions {
             host_name: "adb-1.azuredatabricks.net".to_owned(),

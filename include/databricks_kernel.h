@@ -191,6 +191,17 @@ typedef struct KernelError {
  */
 bool kernel_get_last_error(KernelError* out);
 
+/*
+ * Details of the last error recorded on the calling thread. Strings are NULL
+ * when absent and valid until the next kernel call on that thread.
+ * - `_code`: string code such as `VOLUME_PATH_NOT_ALLOWED`.
+ * - `_local_os_error`: OS error number behind a local file error, or 0.
+ * - `_local_path`: local path of a local file error.
+ */
+const char* kernel_get_last_error_code(void);
+int32_t kernel_get_last_error_local_os_error(void);
+const char* kernel_get_last_error_local_path(void);
+
 /* ─── Opaque handles ──────────────────────────────────────────────────
  *
  * All handles are owned heap allocations on the Rust side; the C side
@@ -387,9 +398,16 @@ KernelStatusCode kernel_session_config_set_sea_response_compression_enabled(
 /* Configure the total timeout for one HTTP request, from connection start
  * through response-body completion. A separate 30s connection timeout also
  * applies, so connection establishment is bounded by the shorter limit.
- * `request_timeout_ms == 0` keeps the kernel default (120s). */
+ * `request_timeout_ms == 0` keeps the kernel default (120s). Does not apply to
+ * Volume file transfers. */
 KernelStatusCode kernel_session_config_set_request_timeout(KernelSessionConfig* config,
                                                            uint64_t request_timeout_ms);
+
+/* Configure the idle limit for Volume file transfers: a transfer fails after
+ * this long without progress. `timeout_ms == 0` sets no limit. Unset keeps the
+ * kernel default (15 minutes). */
+KernelStatusCode kernel_session_config_set_storage_read_timeout(KernelSessionConfig* config,
+                                                                uint64_t timeout_ms);
 
 /* Configure the maximum number of idle HTTP connections retained per host.
  * `max_connections` must be greater than zero. Omitting this setter keeps the
@@ -958,6 +976,10 @@ KernelStatusCode kernel_executed_statement_get_result_stream(kernel_executed_sta
  */
 int64_t kernel_executed_statement_num_modified_rows(const kernel_executed_statement_t* exec);
 
+/* Whether the server marked the statement as a Volume PUT, GET or REMOVE. */
+KernelStatusCode kernel_executed_statement_is_volume_operation(
+    const kernel_executed_statement_t* exec, bool* out);
+
 /*
  * Server statement (query) id of a successfully executed statement, as a
  * NUL-terminated C string — the success-path counterpart to the query id on
@@ -1059,6 +1081,8 @@ KernelStatusCode kernel_result_stream_close(kernel_result_stream_t* stream);
  * is a harmless no-op. Free it with `kernel_result_stream_canceller_free`
  * (drives no RPC — drops the box). Do not free it while another thread is
  * inside `_cancel` on the same handle.
+ *
+ * Firing it also stops a running `kernel_result_stream_complete_volume_operation`.
  */
 KernelStatusCode kernel_result_stream_canceller_new(kernel_result_stream_t* stream,
                                                     kernel_result_stream_canceller_t** out);
@@ -1066,6 +1090,32 @@ KernelStatusCode kernel_result_stream_canceller_cancel(
     kernel_result_stream_canceller_t* canceller);
 KernelStatusCode kernel_result_stream_canceller_free(
     kernel_result_stream_canceller_t* canceller);
+
+typedef enum KernelVolumeCompletion {
+  /* The result is not a Volume operation; nothing was done. */
+  KernelVolumeCompletion_NotVolume = 0,
+  /* The PUT uploads caller-supplied bytes, which this API cannot provide. */
+  KernelVolumeCompletion_NeedsInputStream = 1,
+  /* The transfer finished. */
+  KernelVolumeCompletion_Completed = 2
+} KernelVolumeCompletion;
+
+/* Whether the server marked this result as a Volume PUT, GET or REMOVE. */
+KernelStatusCode kernel_result_stream_is_volume_operation(const kernel_result_stream_t* stream,
+                                                          bool* out);
+
+/*
+ * Run the file transfer for a Volume PUT, GET or REMOVE result. Call before
+ * fetching; the instruction row stays readable. Later calls return the first
+ * outcome without transferring again.
+ * `allowed_paths_json`: JSON array of local directories the transfer may use;
+ * the local path, with symlinks resolved, must be inside one of them.
+ * `remove_not_found_is_success`: report success when REMOVE targets a missing
+ * object. `out` is written only on success.
+ */
+KernelStatusCode kernel_result_stream_complete_volume_operation(
+    kernel_result_stream_t* stream, const char* allowed_paths_json,
+    bool remove_not_found_is_success, KernelVolumeCompletion* out);
 
 /* ─── Metadata ────────────────────────────────────────────────────────
  *

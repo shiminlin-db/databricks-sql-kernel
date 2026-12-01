@@ -140,6 +140,12 @@ export const enum AuthMode {
    */
   AzureSpM2m = 'AzureSpM2m'
 }
+/** Outcome of `completeVolumeOperation`. */
+export const enum VolumeCompletion {
+  NotVolume = 'not_volume',
+  NeedsInputStream = 'needs_input_stream',
+  Completed = 'completed'
+}
 /**
  * A single extra HTTP header as an explicit `{ name, value }` pair.
  *
@@ -617,7 +623,8 @@ export interface ConnectionOptions {
    * long a single HTTP round-trip may block waiting on the server
    * before the request errors out. Maps onto the kernel
    * [`HttpConfig::request_timeout`] (the internal reqwest
-   * `Client::timeout`).
+   * `Client::timeout`). It is also the idle limit for Volume file
+   * transfers, where `0` sets no limit; omitted keeps the 15-minute default.
    *
    * Omitted ⇒ kernel default (120 000 ms / 120 s). Napi-rs
    * serialises `u32` as JS `number`; the largest representable value
@@ -888,6 +895,15 @@ export declare class AsyncStatement {
  * post-close contract.
  */
 export declare class AsyncResultHandle {
+  /** True when the server marked this result as a Volume PUT, GET or REMOVE. */
+  get isVolumeOperation(): boolean
+  /**
+   * Runs the file transfer for a Volume PUT, GET or REMOVE result. Call
+   * before fetching; the instruction row stays readable. Keep the parent
+   * `AsyncStatement` open until the transfer finishes: cancelling, closing
+   * or collecting it stops the transfer.
+   */
+  completeVolumeOperation(allowedPaths: Array<string>, removeNotFoundIsSuccess: boolean): Promise<VolumeCompletion>
   /**
    * Server-issued statement id. Cached at construction; readable
    * for log correlation. Matches the parent `AsyncStatement`'s
@@ -1260,6 +1276,14 @@ export declare class Statement {
    * entry points use is not required for this method.
    */
   schema(): ArrowSchema
+  /** True when the server marked this result as a Volume PUT, GET or REMOVE. */
+  get isVolumeOperation(): boolean
+  /**
+   * Runs the file transfer for a Volume PUT, GET or REMOVE result. Call
+   * before fetching; the instruction row stays readable. `cancel()` and
+   * `close()` stop a running transfer.
+   */
+  completeVolumeOperation(allowedPaths: Array<string>, removeNotFoundIsSuccess: boolean): Promise<VolumeCompletion>
   /**
    * Server-side cancel.
    *

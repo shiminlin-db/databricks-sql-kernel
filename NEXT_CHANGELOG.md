@@ -26,6 +26,11 @@ changes go in their respective binding's NEXT_CHANGELOG.
   directories. `HttpConfig::storage_read_timeout` limits how long a transfer
   may go without progress (15 minutes by default). On Unix a GET can also
   write into an existing pipe or character device as the download arrives.
+- C ABI: `kernel_result_stream_complete_volume_operation`, the
+  `kernel_*_is_volume_operation` flags, `kernel_session_config_set_storage_read_timeout`,
+  and `kernel_get_last_error_code` / `_local_os_error` / `_local_path`.
+- ADBC: the `adbc.databricks.statement.staging_allowed_local_paths` statement
+  option runs Volume transfers.
 
 ### Changed
 

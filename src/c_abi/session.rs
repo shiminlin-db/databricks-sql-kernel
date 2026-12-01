@@ -160,6 +160,9 @@ pub struct KernelSessionConfig {
     /// Total request timeout (populated by `..._set_request_timeout`). `None`
     /// keeps [`HttpConfig::default`]'s 120-second timeout.
     request_timeout: Option<Duration>,
+    /// Volume transfer idle limit (populated by `..._set_storage_read_timeout`).
+    /// `None` keeps the kernel default; `Some(None)` sets no limit.
+    storage_read_timeout: Option<Option<Duration>>,
     /// Maximum idle connections retained per host. `None` keeps the kernel
     /// default; populated by `..._set_max_connections`.
     max_connections: Option<usize>,
@@ -298,6 +301,7 @@ pub unsafe extern "C" fn kernel_session_config_new(
         custom_headers: Vec::new(),
         sea_response_compression_enabled: false,
         request_timeout: None,
+        storage_read_timeout: None,
         max_connections: None,
         retry: None,
         // Default to ignoring transactions, matching IgnoreTransactions=1.
@@ -724,6 +728,23 @@ pub unsafe extern "C" fn kernel_session_config_set_request_timeout(
     set_on_config(config, |c| {
         c.request_timeout =
             (request_timeout_ms != 0).then(|| Duration::from_millis(request_timeout_ms));
+        Ok(())
+    })
+}
+
+/// Configure the idle limit for Volume file transfers, which the request
+/// timeout does not bound: a transfer fails after this long without progress.
+/// `timeout_ms == 0` sets no limit. Unset keeps the kernel default (15 minutes).
+///
+/// # Safety
+/// `config` must be a live config handle.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_session_config_set_storage_read_timeout(
+    config: *mut KernelSessionConfig,
+    timeout_ms: u64,
+) -> KernelStatusCode {
+    set_on_config(config, |c| {
+        c.storage_read_timeout = Some((timeout_ms != 0).then(|| Duration::from_millis(timeout_ms)));
         Ok(())
     })
 }
@@ -1759,6 +1780,7 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
         custom_headers,
         sea_response_compression_enabled,
         request_timeout,
+        storage_read_timeout,
         max_connections,
         retry,
         ignore_transactions,
@@ -1818,16 +1840,21 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
             if !custom_headers.is_empty()
                 || sea_response_compression_enabled
                 || request_timeout.is_some()
+                || storage_read_timeout.is_some()
                 || max_connections.is_some()
                 || retry.is_some()
             {
-                builder = builder.http(merge_http_config(
+                let mut http = merge_http_config(
                     custom_headers,
                     sea_response_compression_enabled,
                     request_timeout,
                     max_connections,
                     retry,
-                ));
+                );
+                if let Some(timeout) = storage_read_timeout {
+                    http.storage_read_timeout = timeout;
+                }
+                builder = builder.http(http);
             }
 
             // Programmatic proxy (env-var behaviour preserved when unset).
@@ -2823,6 +2850,26 @@ mod tests {
 
     /// A positive timeout is recorded in milliseconds; zero clears an earlier
     /// override so the kernel default remains authoritative.
+    #[test]
+    fn set_storage_read_timeout_records_a_limit_or_no_limit() {
+        unsafe {
+            let mut config: *mut KernelSessionConfig = std::ptr::null_mut();
+            assert_eq!(
+                kernel_session_config_new(&mut config),
+                KernelStatusCode::Success
+            );
+            assert!(config.as_ref().unwrap().storage_read_timeout.is_none());
+            for (timeout_ms, limit) in [(4_500, Some(Duration::from_millis(4_500))), (0, None)] {
+                assert_eq!(
+                    kernel_session_config_set_storage_read_timeout(config, timeout_ms),
+                    KernelStatusCode::Success
+                );
+                assert_eq!(config.as_ref().unwrap().storage_read_timeout, Some(limit));
+            }
+            kernel_session_config_free(config);
+        }
+    }
+
     #[test]
     fn set_request_timeout_records_and_clears_override() {
         unsafe {

@@ -16,6 +16,12 @@ changes go in the root `NEXT_CHANGELOG.md`.
 - `Session(..., port=None)`: an optional connection port. A value outside
   `0..=65535` raises `ValueError`; a host the kernel can't combine with the port
   raises `KernelError` (`InvalidArgument`).
+- `ExecutedStatement` and `ResultStream` expose `is_volume_operation` and
+  `complete_volume_operation(allowed_paths, remove_not_found_is_success,
+  input_bytes=None)` to run the file transfer for a Volume `PUT`, `GET` or
+  `REMOVE`. `KernelError` carries `local_os_error` and `local_path` for local
+  file failures. A positive `request_timeout_secs` also sets the transfer idle
+  limit.
 
 ### Changed
 - Allow pyarrow 24.x through 26.x on Python 3.10+ (`pyarrow>=23.0.1,<27`),

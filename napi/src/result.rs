@@ -36,6 +36,25 @@ pub struct ArrowBatch {
     pub ipc_bytes: Buffer,
 }
 
+/// Outcome of `completeVolumeOperation`.
+#[napi(string_enum = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeCompletion {
+    NotVolume,
+    NeedsInputStream,
+    Completed,
+}
+
+impl From<databricks_sql_kernel::VolumeCompletion> for VolumeCompletion {
+    fn from(value: databricks_sql_kernel::VolumeCompletion) -> Self {
+        match value {
+            databricks_sql_kernel::VolumeCompletion::NotVolume => Self::NotVolume,
+            databricks_sql_kernel::VolumeCompletion::NeedsInputStream => Self::NeedsInputStream,
+            databricks_sql_kernel::VolumeCompletion::Completed => Self::Completed,
+        }
+    }
+}
+
 /// An Arrow IPC stream payload encoding just the result schema (no
 /// record-batch messages). Returned by `Statement.schema()`.
 #[napi(object)]

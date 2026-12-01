@@ -60,7 +60,7 @@ use tokio::sync::Mutex;
 use arrow_schema::SchemaRef;
 use databricks_sql_kernel::{
     AsyncStatementCanceller, Error as KernelError, ExecutedAsyncStatement, ExecutedStatementHandle,
-    ResultBatch, ResultStream, Statement as KernelStatement,
+    ResultBatch, ResultStream, Statement as KernelStatement, VolumeOptions,
 };
 
 use crate::error::napi_err_from_kernel;
@@ -320,6 +320,7 @@ impl AsyncStatement {
                 .map_err(napi_err_from_kernel)?;
             let statement_id = inner_state.executed_async.statement_id().to_owned();
             let schema = stream.schema();
+            let is_volume_operation = stream.is_volume_operation();
             let stream = Arc::new(Mutex::new(Some(stream)));
             // Registered while `inner` is held, so a queued `close()` sees it.
             results
@@ -330,6 +331,7 @@ impl AsyncStatement {
                 inner: stream,
                 schema,
                 statement_id,
+                is_volume_operation,
             })
         })
         .await
@@ -459,10 +461,45 @@ pub struct AsyncResultHandle {
     inner: Arc<ResultSlot>,
     schema: SchemaRef,
     statement_id: String,
+    is_volume_operation: bool,
 }
 
 #[napi]
 impl AsyncResultHandle {
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    #[napi(getter)]
+    pub fn is_volume_operation(&self) -> bool {
+        self.is_volume_operation
+    }
+
+    /// Runs the file transfer for a Volume PUT, GET or REMOVE result. Call
+    /// before fetching; the instruction row stays readable. Keep the parent
+    /// `AsyncStatement` open until the transfer finishes: cancelling, closing
+    /// or collecting it stops the transfer.
+    #[napi]
+    pub async fn complete_volume_operation(
+        &self,
+        allowed_paths: Vec<String>,
+        remove_not_found_is_success: bool,
+    ) -> napi::Result<crate::result::VolumeCompletion> {
+        let options = VolumeOptions::new(
+            allowed_paths.into_iter().map(Into::into).collect(),
+            remove_not_found_is_success,
+        );
+        let inner = Arc::clone(&self.inner);
+        guarded(async move {
+            let mut guard = inner.lock().await;
+            guard
+                .as_mut()
+                .ok_or_else(|| closed_err("AsyncResultHandle"))?
+                .complete_volume_operation(&options, None)
+                .await
+                .map(Into::into)
+                .map_err(napi_err_from_kernel)
+        })
+        .await
+    }
+
     /// Server-issued statement id. Cached at construction; readable
     /// for log correlation. Matches the parent `AsyncStatement`'s
     /// `statementId`.

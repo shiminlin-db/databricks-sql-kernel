@@ -335,6 +335,36 @@ impl ExecutedStatement {
         self.num_modified_rows
     }
 
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    #[getter]
+    fn is_volume_operation(&self) -> PyResult<bool> {
+        Ok(alive!(self, "ExecutedStatement")
+            .exec
+            .result_stream()
+            .is_volume_operation())
+    }
+
+    /// Run the Volume file transfer before fetching. `input_bytes` is the
+    /// upload for a PUT that returned `NeedsInputStream`.
+    #[pyo3(signature = (allowed_paths, remove_not_found_is_success, input_bytes=None))]
+    fn complete_volume_operation(
+        &mut self,
+        py: Python<'_>,
+        allowed_paths: Vec<String>,
+        remove_not_found_is_success: bool,
+        input_bytes: Option<Vec<u8>>,
+    ) -> PyResult<crate::result_stream::VolumeCompletion> {
+        let inner = alive_mut!(self, "ExecutedStatement");
+        crate::result_stream::complete_volume(
+            py,
+            &inner.runtime,
+            inner.exec.result_stream_mut(),
+            allowed_paths,
+            remove_not_found_is_success,
+            input_bytes,
+        )
+    }
+
     /// Result schema as a `pyarrow.Schema`. Available even after
     /// `close()`.
     fn arrow_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

@@ -17,6 +17,11 @@ layout, or npm publishing. Pure-kernel changes go in the root
 - `ConnectionOptions.port`: an optional connection port. A value outside
   `0..=65535`, or a host the kernel can't combine with the port, gives
   `InvalidArgument`.
+- `Statement` and `AsyncResultHandle` expose `isVolumeOperation` and
+  `completeVolumeOperation(allowedPaths, removeNotFoundIsSuccess)` to run the
+  file transfer for a Volume `PUT`, `GET` or `REMOVE`. Local file errors carry
+  `localOsError`, `localErrorKind` and `localPath`. `socketTimeoutMs` also sets
+  the transfer idle limit; `0` sets no limit.
 
 ### Changed
 

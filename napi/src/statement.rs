@@ -30,13 +30,13 @@
 //!   server logs which key on the same id.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use tokio::sync::Mutex;
 
 use arrow_schema::SchemaRef;
 use databricks_sql_kernel::{
     Error as KernelError, ExecutedStatement, ExecutedStatementHandle, ResultBatch, ResultStream,
-    Statement as KernelStatement,
+    Statement as KernelStatement, StatementCanceller, VolumeOptions,
 };
 
 use crate::error::napi_err_from_kernel;
@@ -139,6 +139,10 @@ pub struct Statement {
     /// (Irrelevant for the `Metadata` variant where cancel is already
     /// a no-op kernel-side; harmless to carry the field regardless.)
     finished: Arc<AtomicBool>,
+    is_volume_operation: bool,
+    /// Stops a running Volume transfer without waiting for `inner`, which the
+    /// transfer holds. Released on close so it does not keep the session alive.
+    volume_canceller: StdMutex<Option<StatementCanceller>>,
 }
 
 impl Statement {
@@ -153,6 +157,8 @@ impl Statement {
     pub(crate) fn from_executed(parent: KernelStatement, executed: ExecutedStatement) -> Self {
         let schema = executed.schema();
         let statement_id = executed.statement_id().to_owned();
+        let is_volume_operation = executed.result_stream().is_volume_operation();
+        let volume_canceller = StdMutex::new(is_volume_operation.then(|| parent.canceller()));
         Self {
             inner: Arc::new(Mutex::new(Some(AnyInner::Executed(Box::new(
                 StatementInner {
@@ -163,6 +169,8 @@ impl Statement {
             schema,
             statement_id,
             finished: Arc::new(AtomicBool::new(false)),
+            is_volume_operation,
+            volume_canceller,
         }
     }
 
@@ -183,6 +191,21 @@ impl Statement {
             schema,
             statement_id: String::new(),
             finished: Arc::new(AtomicBool::new(false)),
+            is_volume_operation: false,
+            volume_canceller: StdMutex::new(None),
+        }
+    }
+
+    fn stop_volume_transfer(&self, release: bool) {
+        let mut canceller = self
+            .volume_canceller
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(canceller) = canceller.as_ref() {
+            canceller.cancel_volume_operation();
+        }
+        if release {
+            canceller.take();
         }
     }
 }
@@ -402,6 +425,41 @@ impl Statement {
         })
     }
 
+    /// True when the server marked this result as a Volume PUT, GET or REMOVE.
+    #[napi(getter)]
+    pub fn is_volume_operation(&self) -> bool {
+        self.is_volume_operation
+    }
+
+    /// Runs the file transfer for a Volume PUT, GET or REMOVE result. Call
+    /// before fetching; the instruction row stays readable. `cancel()` and
+    /// `close()` stop a running transfer.
+    #[napi]
+    pub async fn complete_volume_operation(
+        &self,
+        allowed_paths: Vec<String>,
+        remove_not_found_is_success: bool,
+    ) -> napi::Result<crate::result::VolumeCompletion> {
+        let options = VolumeOptions::new(
+            allowed_paths.into_iter().map(Into::into).collect(),
+            remove_not_found_is_success,
+        );
+        let inner = Arc::clone(&self.inner);
+        guarded(async move {
+            let mut guard = inner.lock().await;
+            let stream = match guard.as_mut().ok_or_else(statement_closed_err)? {
+                AnyInner::Executed(s) => s.executed.result_stream_mut(),
+                AnyInner::Metadata(stream) => stream,
+            };
+            stream
+                .complete_volume_operation(&options, None)
+                .await
+                .map(Into::into)
+                .map_err(napi_err_from_kernel)
+        })
+        .await
+    }
+
     /// Server-side cancel.
     ///
     /// For executed statements: short-circuits to `Ok(())` if
@@ -418,6 +476,7 @@ impl Statement {
     /// has been explicitly `close()`d.
     #[napi]
     pub async fn cancel(&self) -> napi::Result<()> {
+        self.stop_volume_transfer(false);
         // Idempotent against natural completion.
         if self.finished.load(Ordering::Acquire) {
             return Ok(());
@@ -477,6 +536,7 @@ impl Statement {
     /// resource to release).
     #[napi]
     pub async fn close(&self) -> napi::Result<()> {
+        self.stop_volume_transfer(true);
         let inner = Arc::clone(&self.inner);
         guarded(async move {
             // Take the inner state out so `Drop` knows there's nothing
@@ -503,6 +563,7 @@ impl Statement {
 
 impl Drop for Statement {
     fn drop(&mut self) {
+        self.stop_volume_transfer(true);
         // Best-effort cleanup: schedule a drop of the kernel handle on
         // the captured tokio runtime. JS callers who need a
         // guaranteed `close_statement` round-trip must call `close()`
@@ -552,6 +613,124 @@ pub(crate) fn statement_closed_err() -> napi::Error {
 mod tests {
     use super::*;
     use arrow_schema::{DataType, Field, Schema};
+
+    #[tokio::test]
+    async fn cancel_and_close_stop_a_running_volume_transfer() {
+        use base64::Engine as _;
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for close in [false, true] {
+            let server = MockServer::start().await;
+            let root = std::env::temp_dir();
+            let local = root.join(format!("napi-volume-{}-{close}", std::process::id()));
+            let batch = arrow_array::RecordBatch::try_from_iter(
+                ["operation", "presignedUrl", "headers", "localFile"]
+                    .into_iter()
+                    .zip([
+                        "GET".to_owned(),
+                        format!("{}/object", server.uri()),
+                        "{}".into(),
+                        local.to_string_lossy().into_owned(),
+                    ])
+                    .map(|(name, value)| {
+                        let column = Arc::new(arrow_array::StringArray::from(vec![value]));
+                        (name, column as arrow_array::ArrayRef)
+                    }),
+            )
+            .unwrap();
+            let mut ipc = Vec::new();
+            let mut writer =
+                arrow_ipc::writer::StreamWriter::try_new(&mut ipc, &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+            drop(writer);
+            let columns: Vec<_> = (0..4)
+                .map(|position| serde_json::json!({"name": batch.schema().field(position).name(), "type_name": "STRING", "type_text": "STRING", "position": position}))
+                .collect();
+            let response = serde_json::json!({
+                "statement_id": "stmt-volume",
+                "status": {"state": "SUCCEEDED"},
+                "manifest": {"is_volume_operation": true, "format": "ARROW_STREAM", "schema": {"column_count": 4, "columns": columns}, "total_chunk_count": 1, "total_row_count": 1},
+                "result": {"chunk_index": 0, "row_offset": 0, "row_count": 1, "attachment": base64::engine::general_purpose::STANDARD.encode(&ipc)},
+            });
+            for (verb, route, body) in [
+                (
+                    "POST",
+                    "/api/2.0/sql/warehouses/test_wh/sessions",
+                    r#"{"session_id":"sess-test"}"#.to_owned(),
+                ),
+                ("POST", "/api/2.0/sql/statements", response.to_string()),
+            ] {
+                Mock::given(method(verb))
+                    .and(path(route))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                    .mount(&server)
+                    .await;
+            }
+            Mock::given(path_regex("/cancel$|^/api/2.0/sql/(sessions|statements)/"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+                .mount(&server)
+                .await;
+            Mock::given(path("/object"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)),
+                )
+                .mount(&server)
+                .await;
+            let session = databricks_sql_kernel::Session::builder()
+                .connection(
+                    databricks_sql_kernel::ConnectionConfig::from_http_path(
+                        server.uri(),
+                        "/sql/1.0/warehouses/test_wh",
+                    )
+                    .unwrap(),
+                )
+                .auth(databricks_sql_kernel::AuthConfig::Pat {
+                    token: "dapi_test_token".into(),
+                    identity_federation_client_id: None,
+                })
+                .open()
+                .await
+                .unwrap();
+            let connection = crate::connection::Connection {
+                session_id: session.session_id().to_owned(),
+                inner: Arc::new(Mutex::new(Some(session))),
+            };
+            let statement = connection
+                .execute_statement("GET".into(), None)
+                .await
+                .unwrap();
+            assert!(statement.is_volume_operation());
+            let stop = async {
+                while !server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|request| request.url.path() == "/object")
+                {
+                    tokio::task::yield_now().await;
+                }
+                if close {
+                    statement.close().await.unwrap();
+                } else {
+                    statement.cancel().await.unwrap();
+                }
+            };
+            let complete = statement
+                .complete_volume_operation(vec![root.to_string_lossy().into_owned()], true);
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(complete, stop)
+            })
+            .await
+            .expect("stopping the statement ends the transfer");
+            assert!(
+                result.unwrap_err().reason.contains("Cancelled"),
+                "close={close}"
+            );
+            assert!(!local.exists());
+        }
+    }
 
     fn make_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]))
@@ -625,6 +804,8 @@ mod tests {
             schema: make_schema(),
             statement_id: "stmt-survives-close".to_owned(),
             finished: Arc::new(AtomicBool::new(false)),
+            is_volume_operation: false,
+            volume_canceller: StdMutex::new(None),
         };
         assert_eq!(stmt.statement_id(), "stmt-survives-close");
     }
@@ -640,6 +821,8 @@ mod tests {
             schema: schema.clone(),
             statement_id: "x".to_owned(),
             finished: Arc::new(AtomicBool::new(false)),
+            is_volume_operation: false,
+            volume_canceller: StdMutex::new(None),
         };
         // Two refs alive: the local + the stmt field.
         assert!(Arc::strong_count(&stmt.schema) >= 2);
@@ -659,6 +842,8 @@ mod tests {
             schema: make_schema(),
             statement_id: "x".to_owned(),
             finished: Arc::new(AtomicBool::new(false)),
+            is_volume_operation: false,
+            volume_canceller: StdMutex::new(None),
         };
         assert!(!stmt.finished.load(Ordering::Acquire));
         stmt.finished.store(true, Ordering::Release);
@@ -675,6 +860,8 @@ mod tests {
             schema: make_schema(),
             statement_id: "x".to_owned(),
             finished: Arc::new(AtomicBool::new(true)),
+            is_volume_operation: false,
+            volume_canceller: StdMutex::new(None),
         };
         assert!(stmt.cancel().await.is_ok());
     }

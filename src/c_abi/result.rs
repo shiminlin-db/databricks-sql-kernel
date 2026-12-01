@@ -623,6 +623,90 @@ pub unsafe extern "C" fn kernel_result_stream_canceller_cancel(
     })
 }
 
+/// Whether the server marked this result as a Volume PUT, GET or REMOVE.
+///
+/// # Safety
+/// `stream` must be a live handle with no other call in flight on it, and
+/// `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_result_stream_is_volume_operation(
+    stream: *const kernel_result_stream_t,
+    out: *mut bool,
+) -> KernelStatusCode {
+    catch_ffi(|| {
+        if stream.is_null() || out.is_null() {
+            return store_invalid_arg("kernel_result_stream_is_volume_operation: null pointer");
+        }
+        let p = stream as *const ResultStreamInner;
+        let marked = match &*std::ptr::addr_of!((*p).shape) {
+            ResultStreamShape::Owned { stream, .. } => stream.is_volume_operation(),
+            ResultStreamShape::Executed { exec, valid } => match executed_ref(*exec, valid) {
+                Ok(exec) => exec.result_stream().is_volume_operation(),
+                Err(code) => return code,
+            },
+        };
+        std::ptr::write(out, marked);
+        KernelStatusCode::Success
+    })
+}
+
+/// Runs the file transfer for a Volume PUT, GET or REMOVE result; see
+/// `ResultStream::complete_volume_operation`. `allowed_paths_json` is a JSON
+/// array of local directories. `kernel_result_stream_canceller_cancel` stops a
+/// running transfer.
+///
+/// # Safety
+/// `stream` must be a live handle with no other call in flight on it,
+/// `allowed_paths_json` must be a NUL-terminated string, and `out` must be
+/// writable.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_result_stream_complete_volume_operation(
+    stream: *mut kernel_result_stream_t,
+    allowed_paths_json: *const std::ffi::c_char,
+    remove_not_found_is_success: bool,
+    out: *mut crate::VolumeCompletion,
+) -> KernelStatusCode {
+    catch_ffi(|| {
+        if stream.is_null() || allowed_paths_json.is_null() || out.is_null() {
+            return store_invalid_arg(
+                "kernel_result_stream_complete_volume_operation: null pointer",
+            );
+        }
+        let Some(roots) = std::ffi::CStr::from_ptr(allowed_paths_json)
+            .to_str()
+            .ok()
+            .and_then(|text| serde_json::from_str::<Vec<std::path::PathBuf>>(text).ok())
+        else {
+            return store_invalid_arg("allowed_paths_json must be a JSON array of strings");
+        };
+        let options = crate::VolumeOptions::new(roots, remove_not_found_is_success);
+        let p = stream as *mut ResultStreamInner;
+        let cancel: CancellationToken = (*std::ptr::addr_of!((*p).cancel)).clone();
+        let stream = match &mut *std::ptr::addr_of_mut!((*p).shape) {
+            ResultStreamShape::Owned { stream, .. } => stream,
+            ResultStreamShape::Executed { exec, valid } => match executed_ref(*exec, valid) {
+                Ok(exec) => exec.result_stream_mut(),
+                Err(code) => return code,
+            },
+        };
+        match block_on_ffi(move || async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    Err(Error::cancelled().message("result stream was cancelled"))
+                }
+                outcome = stream.complete_volume_operation(&options, None) => outcome,
+            }
+        }) {
+            Ok(outcome) => {
+                std::ptr::write(out, outcome);
+                KernelStatusCode::Success
+            }
+            Err(code) => code,
+        }
+    })
+}
+
 /// Free a result-stream canceller handle. Does not touch the originating stream.
 /// Drives no RPC (only drops the box), so its order relative to
 /// `kernel_result_stream_close` is free.
@@ -676,6 +760,94 @@ mod tests {
                 .unwrap()
         });
         into_raw_result_stream(schema, stream)
+    }
+
+    #[test]
+    fn volume_completion_runs_once_and_a_stream_cancel_stops_it() {
+        use crate::reader::test_utils::MockReader;
+        use crate::result_stream::ResultStream;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = rt.block_on(wiremock::MockServer::start());
+        rt.block_on(
+            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server),
+        );
+        let batch = RecordBatch::try_from_iter(
+            ["operation", "presignedUrl", "headers", "localFile"]
+                .into_iter()
+                .zip([
+                    "REMOVE".to_owned(),
+                    server.uri(),
+                    "{}".into(),
+                    String::new(),
+                ])
+                .map(|(name, value)| {
+                    let column = Arc::new(arrow_array::StringArray::from(vec![value]));
+                    (name, column as arrow_array::ArrayRef)
+                }),
+        )
+        .unwrap();
+        let manifest: crate::types::sea::ResultManifest =
+            serde_json::from_value(serde_json::json!({
+                "is_volume_operation": true,
+                "format": "ARROW_STREAM",
+                "schema": {"column_count": 4, "columns": []},
+            }))
+            .unwrap();
+        let storage = Arc::new(crate::volume::Storage::new(
+            Default::default(),
+            None,
+            Default::default(),
+            None,
+        ));
+        let [completed, cancelled] = [(); 2].map(|()| {
+            let mut stream = rt
+                .block_on(ResultStream::from_reader(Box::new(MockReader::new(vec![
+                    batch.clone(),
+                ]))))
+                .unwrap();
+            stream.attach_volume(Some(&manifest), &storage.transfer_state());
+            into_raw_result_stream(batch.schema(), stream)
+        });
+        let paths = std::ffi::CString::new("[]").unwrap();
+        let complete = |stream| {
+            let mut outcome = crate::VolumeCompletion::NotVolume;
+            let code = unsafe {
+                kernel_result_stream_complete_volume_operation(
+                    stream,
+                    paths.as_ptr(),
+                    false,
+                    &mut outcome,
+                )
+            };
+            (code, outcome)
+        };
+        let mut marked = false;
+        unsafe { kernel_result_stream_is_volume_operation(completed, &mut marked) };
+        assert!(marked);
+        for _ in 0..2 {
+            assert_eq!(
+                complete(completed),
+                (
+                    KernelStatusCode::Success,
+                    crate::VolumeCompletion::Completed
+                )
+            );
+        }
+        let mut canceller = std::ptr::null_mut();
+        unsafe {
+            kernel_result_stream_canceller_new(cancelled, &mut canceller);
+            kernel_result_stream_canceller_cancel(canceller);
+        }
+        assert_eq!(complete(cancelled).0, KernelStatusCode::Cancelled);
+        unsafe {
+            kernel_result_stream_canceller_free(canceller);
+            kernel_result_stream_close(completed);
+            kernel_result_stream_close(cancelled);
+        }
+        rt.block_on(server.verify());
     }
 
     /// End-of-stream on an Owned stream returns `Success` with a

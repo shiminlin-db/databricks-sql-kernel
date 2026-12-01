@@ -81,6 +81,7 @@ fn databricks_sql_kernel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<statement::ExecutedStatement>()?;
     m.add_class::<statement::StatementCanceller>()?;
     m.add_class::<executed_async::ExecutedAsyncStatement>()?;
+    m.add_class::<result_stream::VolumeCompletion>()?;
     m.add_class::<executed_async::AsyncStatementReader>()?;
     m.add_class::<metadata::Metadata>()?;
     m.add_class::<result_stream::ResultStream>()?;
