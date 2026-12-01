@@ -259,6 +259,9 @@ impl StatementCancellationHandle {
             return Ok(());
         }
         if self.blocking_execute.load(Ordering::Acquire) {
+            // The execution may already have returned and be about to start a
+            // Volume transfer, which the notification would not reach.
+            self.canceller.cancel_volume_operation();
             self.cancellation_notify.notify_waiters();
             return Ok(());
         }
