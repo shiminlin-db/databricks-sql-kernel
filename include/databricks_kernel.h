@@ -1107,7 +1107,8 @@ KernelStatusCode kernel_result_stream_is_volume_operation(const kernel_result_st
 /*
  * Run the file transfer for a Volume PUT, GET or REMOVE result. Call before
  * fetching; the instruction row stays readable. Later calls return the first
- * outcome without transferring again.
+ * outcome without transferring again. Once the stream's canceller fires, every
+ * call returns `KernelStatusCode_Cancelled`, as `next_batch` does.
  * `allowed_paths_json`: JSON array of local directories the transfer may use;
  * the local path, with symlinks resolved, must be inside one of them.
  * `remove_not_found_is_success`: report success when REMOVE targets a missing

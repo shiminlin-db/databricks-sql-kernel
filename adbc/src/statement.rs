@@ -1565,10 +1565,10 @@ mod tests {
 
         let runtime = RuntimeHandle::create().unwrap();
         let server = runtime.block_on_safe(MockServer::start());
-        let response = |operation: &str, local_file: &str| {
+        let response = |operation: &str, route: &str, local_file: &str| {
             let values = [
                 operation.to_owned(),
-                format!("{}/object", server.uri()),
+                format!("{}/{route}", server.uri()),
                 "{}".into(),
                 local_file.to_owned(),
             ];
@@ -1600,15 +1600,21 @@ mod tests {
             })
             .to_string()
         };
-        let remove = response("REMOVE", "");
-        let put_from_caller = response("PUT", "__input_stream__");
+        let remove = response("REMOVE", "object", "");
+        let put_from_caller = response("PUT", "object", "__input_stream__");
+        let slow_remove = response("REMOVE", "slow", "");
         runtime.block_on_safe(async {
-            Mock::given(method("POST"))
-                .and(path("/api/2.0/sql/statements"))
-                .and(body_string_contains("__input_stream__"))
-                .respond_with(ResponseTemplate::new(200).set_body_string(put_from_caller))
-                .mount(&server)
-                .await;
+            for (marker, body) in [
+                ("__input_stream__", put_from_caller),
+                ("files/slow", slow_remove),
+            ] {
+                Mock::given(method("POST"))
+                    .and(path("/api/2.0/sql/statements"))
+                    .and(body_string_contains(marker))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                    .mount(&server)
+                    .await;
+            }
             for (verb, route, body) in [
                 (
                     "POST",
@@ -1616,6 +1622,11 @@ mod tests {
                     r#"{"session_id":"sess-test"}"#.to_owned(),
                 ),
                 ("POST", "/api/2.0/sql/statements", remove.clone()),
+                (
+                    "POST",
+                    "/api/2.0/sql/statements/stmt-volume/cancel",
+                    "{}".into(),
+                ),
                 ("GET", "/api/2.0/sql/statements/stmt-volume", remove),
             ] {
                 Mock::given(method(verb))
@@ -1628,6 +1639,11 @@ mod tests {
                 .and(path("/object"))
                 .respond_with(ResponseTemplate::new(204))
                 .expect(6)
+                .mount(&server)
+                .await;
+            Mock::given(method("DELETE"))
+                .and(path("/slow"))
+                .respond_with(ResponseTemplate::new(204).set_delay(Duration::from_secs(30)))
                 .mount(&server)
                 .await;
             Mock::given(method("DELETE"))
@@ -1656,6 +1672,7 @@ mod tests {
             (true, true, true),
             (true, false, false),
             (false, false, false),
+            (true, true, false),
         ] {
             let mut statement = connection.new_statement().unwrap();
             statement
@@ -1733,6 +1750,37 @@ mod tests {
             .unwrap();
         let error = statement.execute_update().unwrap_err();
         assert_eq!(error.status, Status::NotImplemented);
+
+        // Cancelling stops a running transfer.
+        let mut statement = connection.new_statement().unwrap();
+        statement
+            .set_sql_query("REMOVE '/Volumes/main/default/files/slow'")
+            .unwrap();
+        statement
+            .set_option(
+                OptionStatement::Other(STAGING_ALLOWED_PATHS_OPTION.into()),
+                "[]".into(),
+            )
+            .unwrap();
+        let cancellation = statement.cancellation_handle();
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !runtime
+                    .block_on_safe(server.received_requests())
+                    .unwrap()
+                    .iter()
+                    .any(|request| request.url.path() == "/slow")
+                {
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancellation.cancel().unwrap();
+            });
+            let error = statement.execute_update().unwrap_err();
+            assert_eq!(error.status, Status::Cancelled);
+        });
+        assert!(started.elapsed() < Duration::from_secs(10));
         runtime.block_on_safe(server.verify());
     }
 

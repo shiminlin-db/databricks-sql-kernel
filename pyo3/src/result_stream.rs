@@ -23,6 +23,7 @@ use arrow_pyarrow::ToPyArrow;
 use arrow_schema::Schema;
 use databricks_sql_kernel::ResultStream as KResultStream;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use std::sync::Arc;
 
 /// Python-facing borrowed result stream.
@@ -131,7 +132,7 @@ impl ResultStream {
         py: Python<'_>,
         allowed_paths: Vec<String>,
         remove_not_found_is_success: bool,
-        input_bytes: Option<Vec<u8>>,
+        input_bytes: Option<PyBackedBytes>,
     ) -> PyResult<VolumeCompletion> {
         let inner = alive_mut!(self, "ResultStream");
         complete_volume(
@@ -140,7 +141,7 @@ impl ResultStream {
             &mut inner.stream,
             allowed_paths,
             remove_not_found_is_success,
-            input_bytes,
+            input_bytes.map(|bytes| bytes.to_vec()),
         )
     }
 

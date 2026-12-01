@@ -31,6 +31,7 @@ use databricks_sql_kernel::{
     Statement as KStatement, StatementCanceller as KStatementCanceller,
 };
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -352,7 +353,7 @@ impl ExecutedStatement {
         py: Python<'_>,
         allowed_paths: Vec<String>,
         remove_not_found_is_success: bool,
-        input_bytes: Option<Vec<u8>>,
+        input_bytes: Option<PyBackedBytes>,
     ) -> PyResult<crate::result_stream::VolumeCompletion> {
         let inner = alive_mut!(self, "ExecutedStatement");
         crate::result_stream::complete_volume(
@@ -361,7 +362,7 @@ impl ExecutedStatement {
             inner.exec.result_stream_mut(),
             allowed_paths,
             remove_not_found_is_success,
-            input_bytes,
+            input_bytes.map(|bytes| bytes.to_vec()),
         )
     }
 

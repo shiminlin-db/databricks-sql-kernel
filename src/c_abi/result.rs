@@ -653,7 +653,8 @@ pub unsafe extern "C" fn kernel_result_stream_is_volume_operation(
 /// Runs the file transfer for a Volume PUT, GET or REMOVE result; see
 /// `ResultStream::complete_volume_operation`. `allowed_paths_json` is a JSON
 /// array of local directories. `kernel_result_stream_canceller_cancel` stops a
-/// running transfer.
+/// running transfer, and afterwards every call returns `Cancelled`, as
+/// `next_batch` does.
 ///
 /// # Safety
 /// `stream` must be a live handle with no other call in flight on it,
