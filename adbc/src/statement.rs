@@ -1560,53 +1560,63 @@ mod tests {
             Connection as _, Database as _, Driver as _, Optionable as _, Statement as _,
         };
         use base64::Engine as _;
-        use wiremock::matchers::{method, path};
+        use wiremock::matchers::{body_string_contains, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let runtime = RuntimeHandle::create().unwrap();
         let server = runtime.block_on_safe(MockServer::start());
-        let values = [
-            "REMOVE".to_owned(),
-            format!("{}/object", server.uri()),
-            "{}".into(),
-            String::new(),
-        ];
-        let names = ["operation", "presignedUrl", "headers", "localFile"];
-        let batch =
-            RecordBatch::try_from_iter(names.into_iter().zip(values).map(|(name, value)| {
-                (
-                    name,
-                    Arc::new(StringArray::from(vec![value])) as arrow_array::ArrayRef,
-                )
-            }))
-            .unwrap();
-        let mut ipc = Vec::new();
-        let mut writer =
-            arrow_ipc::writer::StreamWriter::try_new(&mut ipc, &batch.schema()).unwrap();
-        writer.write(&batch).unwrap();
-        writer.finish().unwrap();
-        drop(writer);
-        let columns: Vec<_> = names
-            .iter()
-            .enumerate()
-            .map(|(position, name)| serde_json::json!({"name": name, "type_name": "STRING", "type_text": "STRING", "position": position}))
-            .collect();
-        let response = serde_json::json!({
-            "statement_id": "stmt-volume",
-            "status": {"state": "SUCCEEDED"},
-            "manifest": {"is_volume_operation": true, "format": "ARROW_STREAM", "schema": {"column_count": 4, "columns": columns}, "total_chunk_count": 1, "total_row_count": 1},
-            "result": {"chunk_index": 0, "row_offset": 0, "row_count": 1, "attachment": base64::engine::general_purpose::STANDARD.encode(&ipc)},
-        })
-        .to_string();
+        let response = |operation: &str, local_file: &str| {
+            let values = [
+                operation.to_owned(),
+                format!("{}/object", server.uri()),
+                "{}".into(),
+                local_file.to_owned(),
+            ];
+            let names = ["operation", "presignedUrl", "headers", "localFile"];
+            let batch =
+                RecordBatch::try_from_iter(names.into_iter().zip(values).map(|(name, value)| {
+                    (
+                        name,
+                        Arc::new(StringArray::from(vec![value])) as arrow_array::ArrayRef,
+                    )
+                }))
+                .unwrap();
+            let mut ipc = Vec::new();
+            let mut writer =
+                arrow_ipc::writer::StreamWriter::try_new(&mut ipc, &batch.schema()).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+            drop(writer);
+            let columns: Vec<_> = names
+                .iter()
+                .enumerate()
+                .map(|(position, name)| serde_json::json!({"name": name, "type_name": "STRING", "type_text": "STRING", "position": position}))
+                .collect();
+            serde_json::json!({
+                "statement_id": "stmt-volume",
+                "status": {"state": "SUCCEEDED"},
+                "manifest": {"is_volume_operation": true, "format": "ARROW_STREAM", "schema": {"column_count": 4, "columns": columns}, "total_chunk_count": 1, "total_row_count": 1},
+                "result": {"chunk_index": 0, "row_offset": 0, "row_count": 1, "attachment": base64::engine::general_purpose::STANDARD.encode(&ipc)},
+            })
+            .to_string()
+        };
+        let remove = response("REMOVE", "");
+        let put_from_caller = response("PUT", "__input_stream__");
         runtime.block_on_safe(async {
+            Mock::given(method("POST"))
+                .and(path("/api/2.0/sql/statements"))
+                .and(body_string_contains("__input_stream__"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(put_from_caller))
+                .mount(&server)
+                .await;
             for (verb, route, body) in [
                 (
                     "POST",
                     "/api/2.0/sql/warehouses/test_wh/sessions",
                     r#"{"session_id":"sess-test"}"#.to_owned(),
                 ),
-                ("POST", "/api/2.0/sql/statements", response.clone()),
-                ("GET", "/api/2.0/sql/statements/stmt-volume", response),
+                ("POST", "/api/2.0/sql/statements", remove.clone()),
+                ("GET", "/api/2.0/sql/statements/stmt-volume", remove),
             ] {
                 Mock::given(method(verb))
                     .and(path(route))
@@ -1710,6 +1720,19 @@ mod tests {
             };
             assert_eq!(reader.next().unwrap().unwrap().num_rows(), 1, "{path}");
         }
+        // The driver takes no upload bytes, so a PUT from caller input is refused.
+        let mut statement = connection.new_statement().unwrap();
+        statement
+            .set_sql_query("PUT '__input_stream__' INTO '/Volumes/main/default/files/file'")
+            .unwrap();
+        statement
+            .set_option(
+                OptionStatement::Other(STAGING_ALLOWED_PATHS_OPTION.into()),
+                "[]".into(),
+            )
+            .unwrap();
+        let error = statement.execute_update().unwrap_err();
+        assert_eq!(error.status, Status::NotImplemented);
         runtime.block_on_safe(server.verify());
     }
 

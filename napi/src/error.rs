@@ -166,7 +166,7 @@ pub(crate) fn napi_err_from_kernel(e: KernelError) -> NapiError {
         }
         obj.insert(
             "localErrorKind".to_owned(),
-            Value::from(format!("{:?}", local.kind)),
+            Value::from(local_error_kind(local.kind)),
         );
         obj.insert("localPath".to_owned(), Value::from(local.path));
     }
@@ -179,6 +179,18 @@ pub(crate) fn napi_err_from_kernel(e: KernelError) -> NapiError {
     envelope.push_str(&payload);
 
     NapiError::new(status, envelope)
+}
+
+fn local_error_kind(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::NotFound => "NotFound",
+        ErrorKind::PermissionDenied => "PermissionDenied",
+        ErrorKind::AlreadyExists => "AlreadyExists",
+        ErrorKind::NotADirectory => "NotADirectory",
+        ErrorKind::IsADirectory => "IsADirectory",
+        _ => "Other",
+    }
 }
 
 /// Map kernel `ErrorCode` → napi `Status`. The status is mostly
@@ -221,6 +233,16 @@ mod tests {
         assert_eq!(value["localOsError"], 2);
         assert_eq!(value["localErrorKind"], "NotFound");
         assert_eq!(value["localPath"], "local-file");
+
+        let error = KernelError::io().with_local_error(databricks_sql_kernel::LocalFileError::new(
+            None,
+            std::io::ErrorKind::UnexpectedEof,
+            "local-file",
+        ));
+        let encoded = napi_err_from_kernel(error);
+        let value: Value = serde_json::from_str(&encoded.reason[ERROR_SENTINEL.len()..]).unwrap();
+        assert!(value.get("localOsError").is_none());
+        assert_eq!(value["localErrorKind"], "Other");
     }
 
     #[test]

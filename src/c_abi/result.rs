@@ -849,22 +849,29 @@ mod tests {
         }
         let mut canceller = std::ptr::null_mut();
         unsafe { kernel_result_stream_canceller_new(cancelled, &mut canceller) };
-        // Cancel from another thread once the slow storage request is in flight.
         let address = canceller as usize;
-        let canceling = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            unsafe {
-                kernel_result_stream_canceller_cancel(
-                    address as *mut kernel_result_stream_canceller_t,
-                )
-            };
-        });
         let started = std::time::Instant::now();
-        assert_eq!(complete(cancelled).0, KernelStatusCode::Cancelled);
+        std::thread::scope(|scope| {
+            // Cancel from another thread once the slow storage request is in flight.
+            scope.spawn(|| {
+                while !rt
+                    .block_on(server.received_requests())
+                    .unwrap()
+                    .iter()
+                    .any(|request| request.url.path() == "/slow")
+                {
+                    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                unsafe {
+                    kernel_result_stream_canceller_cancel(
+                        address as *mut kernel_result_stream_canceller_t,
+                    )
+                };
+            });
+            assert_eq!(complete(cancelled).0, KernelStatusCode::Cancelled);
+        });
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
-        canceling.join().unwrap();
-        let requests = rt.block_on(server.received_requests()).unwrap();
-        assert!(requests.iter().any(|request| request.url.path() == "/slow"));
         unsafe {
             kernel_result_stream_canceller_free(canceller);
             kernel_result_stream_close(completed);

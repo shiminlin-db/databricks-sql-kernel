@@ -122,7 +122,9 @@ impl ResultStream {
     }
 
     /// Run the Volume file transfer before fetching. `input_bytes` is the
-    /// upload for a PUT that returned `NeedsInputStream`.
+    /// upload for a PUT that returned `NeedsInputStream`. Keep the
+    /// `ExecutedAsyncStatement` this stream came from open until the transfer
+    /// finishes: cancelling, closing or dropping it stops the transfer.
     #[pyo3(signature = (allowed_paths, remove_not_found_is_success, input_bytes=None))]
     fn complete_volume_operation(
         &mut self,
