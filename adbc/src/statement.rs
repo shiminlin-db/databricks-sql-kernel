@@ -1617,7 +1617,7 @@ mod tests {
             Mock::given(method("DELETE"))
                 .and(path("/object"))
                 .respond_with(ResponseTemplate::new(204))
-                .expect(4)
+                .expect(6)
                 .mount(&server)
                 .await;
             Mock::given(method("DELETE"))
@@ -1684,26 +1684,32 @@ mod tests {
                 }
             }
         }
-        let mut statement = connection.new_statement().unwrap();
-        statement
-            .set_sql_query("REMOVE '/Volumes/main/default/files/file'")
-            .unwrap();
-        statement
-            .set_option(
-                OptionStatement::Other(STAGING_ALLOWED_PATHS_OPTION.into()),
-                "[]".into(),
-            )
-            .unwrap();
-        assert_eq!(
+        // Query paths return the instruction row, transferring only with the option.
+        for (path, staging) in [
+            ("execute", true),
+            ("execute", false),
+            ("await_result", true),
+            ("fetch_result", true),
+        ] {
+            let mut statement = connection.new_statement().unwrap();
             statement
-                .execute()
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .num_rows(),
-            1
-        );
+                .set_sql_query("REMOVE '/Volumes/main/default/files/file'")
+                .unwrap();
+            if staging {
+                statement
+                    .set_option(
+                        OptionStatement::Other(STAGING_ALLOWED_PATHS_OPTION.into()),
+                        "[]".into(),
+                    )
+                    .unwrap();
+            }
+            let mut reader = match path {
+                "execute" => statement.execute().unwrap(),
+                "await_result" => statement.submit().unwrap().await_result().unwrap(),
+                _ => statement.submit().unwrap().fetch_result().unwrap(),
+            };
+            assert_eq!(reader.next().unwrap().unwrap().num_rows(), 1, "{path}");
+        }
         runtime.block_on_safe(server.verify());
     }
 

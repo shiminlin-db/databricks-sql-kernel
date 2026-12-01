@@ -619,10 +619,13 @@ mod tests {
         use base64::Engine as _;
         use wiremock::matchers::{method, path, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        for close in [false, true] {
+        for (asynchronous, close) in [(false, false), (false, true), (true, false), (true, true)] {
             let server = MockServer::start().await;
             let root = std::env::temp_dir();
-            let local = root.join(format!("napi-volume-{}-{close}", std::process::id()));
+            let local = root.join(format!(
+                "napi-volume-{}-{asynchronous}-{close}",
+                std::process::id()
+            ));
             let batch = arrow_array::RecordBatch::try_from_iter(
                 ["operation", "presignedUrl", "headers", "localFile"]
                     .into_iter()
@@ -660,6 +663,11 @@ mod tests {
                     r#"{"session_id":"sess-test"}"#.to_owned(),
                 ),
                 ("POST", "/api/2.0/sql/statements", response.to_string()),
+                (
+                    "GET",
+                    "/api/2.0/sql/statements/stmt-volume",
+                    response.to_string(),
+                ),
             ] {
                 Mock::given(method(verb))
                     .and(path(route))
@@ -696,12 +704,7 @@ mod tests {
                 session_id: session.session_id().to_owned(),
                 inner: Arc::new(Mutex::new(Some(session))),
             };
-            let statement = connection
-                .execute_statement("GET".into(), None)
-                .await
-                .unwrap();
-            assert!(statement.is_volume_operation());
-            let stop = async {
+            let requested = || async {
                 while !server
                     .received_requests()
                     .await
@@ -711,22 +714,47 @@ mod tests {
                 {
                     tokio::task::yield_now().await;
                 }
-                if close {
-                    statement.close().await.unwrap();
-                } else {
-                    statement.cancel().await.unwrap();
-                }
             };
-            let complete = statement
-                .complete_volume_operation(vec![root.to_string_lossy().into_owned()], true);
-            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                tokio::join!(complete, stop)
-            })
-            .await
-            .expect("stopping the statement ends the transfer");
+            let roots = vec![root.to_string_lossy().into_owned()];
+            let limit = std::time::Duration::from_secs(10);
+            let result = if asynchronous {
+                let statement = connection
+                    .submit_statement("GET".into(), None)
+                    .await
+                    .unwrap();
+                let handle = statement.await_result().await.unwrap();
+                assert!(handle.is_volume_operation());
+                let stop = async {
+                    requested().await;
+                    if close {
+                        statement.close().await.unwrap();
+                    } else {
+                        statement.cancel().await.unwrap();
+                    }
+                };
+                let complete = handle.complete_volume_operation(roots, true);
+                tokio::time::timeout(limit, async { tokio::join!(complete, stop).0 }).await
+            } else {
+                let statement = connection
+                    .execute_statement("GET".into(), None)
+                    .await
+                    .unwrap();
+                assert!(statement.is_volume_operation());
+                let stop = async {
+                    requested().await;
+                    if close {
+                        statement.close().await.unwrap();
+                    } else {
+                        statement.cancel().await.unwrap();
+                    }
+                };
+                let complete = statement.complete_volume_operation(roots, true);
+                tokio::time::timeout(limit, async { tokio::join!(complete, stop).0 }).await
+            };
+            let result = result.expect("stopping the statement ends the transfer");
             assert!(
                 result.unwrap_err().reason.contains("Cancelled"),
-                "close={close}"
+                "asynchronous={asynchronous} close={close}"
             );
             assert!(!local.exists());
         }

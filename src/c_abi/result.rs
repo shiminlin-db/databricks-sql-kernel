@@ -768,27 +768,37 @@ mod tests {
         use crate::result_stream::ResultStream;
         let rt = tokio::runtime::Runtime::new().unwrap();
         let server = rt.block_on(wiremock::MockServer::start());
-        rt.block_on(
-            wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+        rt.block_on(async {
+            wiremock::Mock::given(wiremock::matchers::path("/object"))
                 .respond_with(wiremock::ResponseTemplate::new(200))
                 .expect(1)
-                .mount(&server),
-        );
-        let batch = RecordBatch::try_from_iter(
-            ["operation", "presignedUrl", "headers", "localFile"]
-                .into_iter()
-                .zip([
-                    "REMOVE".to_owned(),
-                    server.uri(),
-                    "{}".into(),
-                    String::new(),
-                ])
-                .map(|(name, value)| {
-                    let column = Arc::new(arrow_array::StringArray::from(vec![value]));
-                    (name, column as arrow_array::ArrayRef)
-                }),
-        )
-        .unwrap();
+                .mount(&server)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::path("/slow"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_delay(std::time::Duration::from_secs(30)),
+                )
+                .mount(&server)
+                .await;
+        });
+        let batch = |route: &str| {
+            RecordBatch::try_from_iter(
+                ["operation", "presignedUrl", "headers", "localFile"]
+                    .into_iter()
+                    .zip([
+                        "REMOVE".to_owned(),
+                        format!("{}/{route}", server.uri()),
+                        "{}".into(),
+                        String::new(),
+                    ])
+                    .map(|(name, value)| {
+                        let column = Arc::new(arrow_array::StringArray::from(vec![value]));
+                        (name, column as arrow_array::ArrayRef)
+                    }),
+            )
+            .unwrap()
+        };
         let manifest: crate::types::sea::ResultManifest =
             serde_json::from_value(serde_json::json!({
                 "is_volume_operation": true,
@@ -802,7 +812,8 @@ mod tests {
             Default::default(),
             None,
         ));
-        let [completed, cancelled] = [(); 2].map(|()| {
+        let [completed, cancelled] = ["object", "slow"].map(|route| {
+            let batch = batch(route);
             let mut stream = rt
                 .block_on(ResultStream::from_reader(Box::new(MockReader::new(vec![
                     batch.clone(),
@@ -837,11 +848,23 @@ mod tests {
             );
         }
         let mut canceller = std::ptr::null_mut();
-        unsafe {
-            kernel_result_stream_canceller_new(cancelled, &mut canceller);
-            kernel_result_stream_canceller_cancel(canceller);
-        }
+        unsafe { kernel_result_stream_canceller_new(cancelled, &mut canceller) };
+        // Cancel from another thread once the slow storage request is in flight.
+        let address = canceller as usize;
+        let canceling = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            unsafe {
+                kernel_result_stream_canceller_cancel(
+                    address as *mut kernel_result_stream_canceller_t,
+                )
+            };
+        });
+        let started = std::time::Instant::now();
         assert_eq!(complete(cancelled).0, KernelStatusCode::Cancelled);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        canceling.join().unwrap();
+        let requests = rt.block_on(server.received_requests()).unwrap();
+        assert!(requests.iter().any(|request| request.url.path() == "/slow"));
         unsafe {
             kernel_result_stream_canceller_free(canceller);
             kernel_result_stream_close(completed);
