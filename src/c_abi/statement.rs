@@ -827,25 +827,26 @@ pub unsafe extern "C" fn kernel_executed_statement_is_volume_operation(
     exec: *const kernel_executed_statement_t,
     out: *mut bool,
 ) -> KernelStatusCode {
-    crate::c_abi::error::clear_error();
-    let Some(handle) = (exec as *const ExecutedHandle).as_ref() else {
-        return store_invalid_arg(
-            "kernel_executed_statement_is_volume_operation: exec must not be null",
-        );
-    };
-    if out.is_null() {
-        return store_invalid_arg(
-            "kernel_executed_statement_is_volume_operation: out must not be null",
-        );
-    }
-    if !handle.exec.is_valid() {
-        return store_and_code(Error::new(
-            crate::kernel_error::ErrorCode::InvalidStatementHandle,
-            "executed statement was invalidated by a re-execute or close on its parent statement",
-        ));
-    }
-    std::ptr::write(out, handle.exec.result_stream().is_volume_operation());
-    KernelStatusCode::Success
+    catch_ffi(|| {
+        let Some(handle) = (exec as *const ExecutedHandle).as_ref() else {
+            return store_invalid_arg(
+                "kernel_executed_statement_is_volume_operation: exec must not be null",
+            );
+        };
+        if out.is_null() {
+            return store_invalid_arg(
+                "kernel_executed_statement_is_volume_operation: out must not be null",
+            );
+        }
+        if !handle.exec.is_valid() {
+            return store_and_code(Error::new(
+                crate::kernel_error::ErrorCode::InvalidStatementHandle,
+                "executed statement was invalidated by a re-execute or close on its parent statement",
+            ));
+        }
+        std::ptr::write(out, handle.exec.result_stream().is_volume_operation());
+        KernelStatusCode::Success
+    })
 }
 
 /// The server statement (query) id of a successfully executed statement, as a

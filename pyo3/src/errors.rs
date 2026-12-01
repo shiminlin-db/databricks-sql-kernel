@@ -106,16 +106,13 @@ fn attach_attrs(
 }
 
 /// A local file error also carries the OS error number and path, so the
-/// connector can raise the matching `OSError`.
+/// connector can raise the matching `OSError`; both are `None` otherwise.
 fn attach_local_error(
     bound: &Bound<'_, PyAny>,
     local: Option<&databricks_sql_kernel::LocalFileError>,
 ) -> PyResult<()> {
-    if let Some(local) = local {
-        bound.setattr("local_os_error", local.raw_os_error)?;
-        bound.setattr("local_path", local.path.as_str())?;
-    }
-    Ok(())
+    bound.setattr("local_os_error", local.and_then(|local| local.raw_os_error))?;
+    bound.setattr("local_path", local.map(|local| local.path.as_str()))
 }
 
 /// Convert a kernel `Error` into a `KernelError` Python exception
@@ -197,7 +194,9 @@ pub(crate) fn closed_err(handle_name: &str) -> PyErr {
             None,
             None,
             None,
-        ) {
+        )
+        .and_then(|()| attach_local_error(bound.as_any(), None))
+        {
             return setattr_err;
         }
         py_err

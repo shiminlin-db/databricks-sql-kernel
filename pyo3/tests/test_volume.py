@@ -130,3 +130,8 @@ def test_local_file_errors_carry_the_os_error_and_path(tmp_path):
         assert raised.value.error_code == "VOLUME_LOCAL_FILE_ERROR"
         assert raised.value.local_os_error == errno.ENOENT
         assert raised.value.local_path == str(missing)
+        executed.close()
+        with pytest.raises(k.KernelError) as closed:
+            executed.complete_volume_operation([str(tmp_path)], False)
+        assert closed.value.local_os_error is None
+        assert closed.value.local_path is None

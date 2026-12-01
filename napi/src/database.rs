@@ -932,8 +932,6 @@ pub async fn open_session(mut options: ConnectionOptions) -> napi::Result<Connec
 mod tests {
     use super::*;
 
-    /// Minimal options with only the required transport fields set;
-    /// auth fields default to "absent" so each test sets what it needs.
     #[test]
     fn socket_timeout_also_limits_volume_transfers() {
         use std::time::Duration;
@@ -949,6 +947,8 @@ mod tests {
         }
     }
 
+    /// Minimal options with only the required transport fields set;
+    /// auth fields default to "absent" so each test sets what it needs.
     fn base() -> ConnectionOptions {
         ConnectionOptions {
             host_name: "adb-1.azuredatabricks.net".to_owned(),

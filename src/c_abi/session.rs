@@ -2848,8 +2848,6 @@ mod tests {
         }
     }
 
-    /// A positive timeout is recorded in milliseconds; zero clears an earlier
-    /// override so the kernel default remains authoritative.
     #[test]
     fn set_storage_read_timeout_records_a_limit_or_no_limit() {
         unsafe {
@@ -2870,6 +2868,8 @@ mod tests {
         }
     }
 
+    /// A positive timeout is recorded in milliseconds; zero clears an earlier
+    /// override so the kernel default remains authoritative.
     #[test]
     fn set_request_timeout_records_and_clears_override() {
         unsafe {

@@ -893,23 +893,22 @@ impl adbc_core::Statement for Statement {
         let Some(binding) = self.binding.take() else {
             if !self.enable_direct_results {
                 let (executed, stream) = self.execute_async_inner()?;
-                require_volume_options(stream.is_volume_operation(), self.volume_options.as_ref())?;
+                let marked = stream.is_volume_operation();
                 let count = executed.num_modified_rows();
                 drop(stream);
                 self.runtime
                     .block_on_safe(executed.close())
                     .map_err(map_kernel_error)?;
+                require_volume_options(marked, self.volume_options.as_ref())?;
                 return Ok(count);
             }
             let executed = self.execute_inner()?;
-            require_volume_options(
-                executed.result_stream().is_volume_operation(),
-                self.volume_options.as_ref(),
-            )?;
+            let marked = executed.result_stream().is_volume_operation();
             let count = executed.num_modified_rows();
             self.runtime
                 .block_on_safe(executed.close())
                 .map_err(map_kernel_error)?;
+            require_volume_options(marked, self.volume_options.as_ref())?;
             return Ok(count);
         };
 
