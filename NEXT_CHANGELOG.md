@@ -20,8 +20,16 @@ changes go in their respective binding's NEXT_CHANGELOG.
   `kernel_session_config_set_port` connect to `host:port`, so bindings no longer
   build it into the host. A non-default port is rejected with `InvalidArgument`
   if the host has credentials, a path, query or fragment.
+- Volume `PUT`, `GET` and `REMOVE`: `ResultStream::complete_volume_operation`
+  runs the file transfer for a result the server marks as a Volume operation.
+  Local paths, with symlinks resolved, must be inside the caller's allowed
+  directories. `HttpConfig::storage_read_timeout` limits how long a transfer
+  may go without progress (15 minutes by default).
 
 ### Changed
+
+- `Error` and `ResultManifest` have new public fields (`local_error`,
+  `is_volume_operation`). Code that builds them with struct literals must set them.
 
 ### Updated
 
