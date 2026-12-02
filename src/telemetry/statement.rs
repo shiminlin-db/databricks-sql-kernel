@@ -395,6 +395,7 @@ mod tests {
             None,
             Default::default(),
             None,
+            tokio::runtime::Handle::current(),
         ));
         stream.attach_volume(Some(&manifest), &storage.transfer_state());
         let error = stream
