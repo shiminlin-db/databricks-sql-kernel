@@ -60,7 +60,7 @@ use tokio::sync::Mutex;
 use arrow_schema::SchemaRef;
 use databricks_sql_kernel::{
     AsyncStatementCanceller, Error as KernelError, ExecutedAsyncStatement, ExecutedStatementHandle,
-    ResultBatch, ResultStream, Statement as KernelStatement, VolumeOptions,
+    ResultBatch, ResultStream, Statement as KernelStatement,
 };
 
 use crate::error::napi_err_from_kernel;
@@ -473,29 +473,21 @@ impl AsyncResultHandle {
     }
 
     /// Runs the file transfer for a Volume PUT, GET or REMOVE result. Call
-    /// before fetching; the instruction row stays readable. Keep the parent
-    /// `AsyncStatement` open until the transfer finishes: cancelling, closing
-    /// or collecting it stops the transfer.
+    /// before fetching; the instruction row stays readable. Cancelling or
+    /// closing the parent `AsyncStatement` stops the transfer.
     #[napi]
     pub async fn complete_volume_operation(
         &self,
         allowed_paths: Vec<String>,
         remove_not_found_is_success: bool,
     ) -> napi::Result<crate::result::VolumeCompletion> {
-        let options = VolumeOptions::new(
-            allowed_paths.into_iter().map(Into::into).collect(),
-            remove_not_found_is_success,
-        );
         let inner = Arc::clone(&self.inner);
         guarded(async move {
             let mut guard = inner.lock().await;
-            guard
+            let stream = guard
                 .as_mut()
-                .ok_or_else(|| closed_err("AsyncResultHandle"))?
-                .complete_volume_operation(&options, None)
-                .await
-                .map(Into::into)
-                .map_err(napi_err_from_kernel)
+                .ok_or_else(|| closed_err("AsyncResultHandle"))?;
+            crate::result::complete_volume(stream, allowed_paths, remove_not_found_is_success).await
         })
         .await
     }

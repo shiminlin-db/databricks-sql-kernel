@@ -36,7 +36,7 @@ use tokio::sync::Mutex;
 use arrow_schema::SchemaRef;
 use databricks_sql_kernel::{
     Error as KernelError, ExecutedStatement, ExecutedStatementHandle, ResultBatch, ResultStream,
-    Statement as KernelStatement, StatementCanceller, VolumeOptions,
+    Statement as KernelStatement, StatementCanceller,
 };
 
 use crate::error::napi_err_from_kernel;
@@ -440,10 +440,6 @@ impl Statement {
         allowed_paths: Vec<String>,
         remove_not_found_is_success: bool,
     ) -> napi::Result<crate::result::VolumeCompletion> {
-        let options = VolumeOptions::new(
-            allowed_paths.into_iter().map(Into::into).collect(),
-            remove_not_found_is_success,
-        );
         let inner = Arc::clone(&self.inner);
         guarded(async move {
             let mut guard = inner.lock().await;
@@ -451,11 +447,7 @@ impl Statement {
                 AnyInner::Executed(s) => s.executed.result_stream_mut(),
                 AnyInner::Metadata(stream) => stream,
             };
-            stream
-                .complete_volume_operation(&options, None)
-                .await
-                .map(Into::into)
-                .map_err(napi_err_from_kernel)
+            crate::result::complete_volume(stream, allowed_paths, remove_not_found_is_success).await
         })
         .await
     }
@@ -753,9 +745,14 @@ mod tests {
                 let complete = statement.complete_volume_operation(roots, true);
                 tokio::time::timeout(limit, async { tokio::join!(complete, stop).0 }).await
             };
-            let result = result.expect("stopping the statement ends the transfer");
-            assert!(
-                result.unwrap_err().reason.contains("Cancelled"),
+            let reason = result
+                .expect("stopping the statement ends the transfer")
+                .unwrap_err()
+                .reason;
+            let error: serde_json::Value =
+                serde_json::from_str(&reason[crate::error::ERROR_SENTINEL.len()..]).unwrap();
+            assert_eq!(
+                error["code"], "Cancelled",
                 "asynchronous={asynchronous} close={close}"
             );
             assert!(!local.exists());

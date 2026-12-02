@@ -45,6 +45,23 @@ pub enum VolumeCompletion {
     Completed,
 }
 
+/// Runs the Volume transfer of `stream` within `allowed_paths`.
+pub(crate) async fn complete_volume(
+    stream: &mut databricks_sql_kernel::ResultStream,
+    allowed_paths: Vec<String>,
+    remove_not_found_is_success: bool,
+) -> napi::Result<VolumeCompletion> {
+    let options = databricks_sql_kernel::VolumeOptions::new(
+        allowed_paths.into_iter().map(Into::into).collect(),
+        remove_not_found_is_success,
+    );
+    stream
+        .complete_volume_operation(&options, None)
+        .await
+        .map(Into::into)
+        .map_err(crate::error::napi_err_from_kernel)
+}
+
 impl From<databricks_sql_kernel::VolumeCompletion> for VolumeCompletion {
     fn from(value: databricks_sql_kernel::VolumeCompletion) -> Self {
         match value {

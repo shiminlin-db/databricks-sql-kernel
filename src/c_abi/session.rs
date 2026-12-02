@@ -162,7 +162,7 @@ pub struct KernelSessionConfig {
     request_timeout: Option<Duration>,
     /// Volume transfer idle limit (populated by `..._set_storage_read_timeout`).
     /// `None` keeps the kernel default; `Some(None)` sets no limit.
-    storage_read_timeout: Option<Option<Duration>>,
+    storage_read_timeout: Option<Duration>,
     /// Maximum idle connections retained per host. `None` keeps the kernel
     /// default; populated by `..._set_max_connections`.
     max_connections: Option<usize>,
@@ -744,7 +744,8 @@ pub unsafe extern "C" fn kernel_session_config_set_storage_read_timeout(
     timeout_ms: u64,
 ) -> KernelStatusCode {
     set_on_config(config, |c| {
-        c.storage_read_timeout = Some((timeout_ms != 0).then(|| Duration::from_millis(timeout_ms)));
+        // Zero is no limit, which the kernel reads from a zero duration.
+        c.storage_read_timeout = Some(Duration::from_millis(timeout_ms));
         Ok(())
     })
 }
@@ -1852,7 +1853,7 @@ fn build_session(config: KernelSessionConfig) -> Result<Session, KernelStatusCod
                     retry,
                 );
                 if let Some(timeout) = storage_read_timeout {
-                    http.storage_read_timeout = timeout;
+                    http.storage_read_timeout = Some(timeout);
                 }
                 builder = builder.http(http);
             }
@@ -2857,7 +2858,8 @@ mod tests {
                 KernelStatusCode::Success
             );
             assert!(config.as_ref().unwrap().storage_read_timeout.is_none());
-            for (timeout_ms, limit) in [(4_500, Some(Duration::from_millis(4_500))), (0, None)] {
+            for (timeout_ms, limit) in [(4_500, Duration::from_millis(4_500)), (0, Duration::ZERO)]
+            {
                 assert_eq!(
                     kernel_session_config_set_storage_read_timeout(config, timeout_ms),
                     KernelStatusCode::Success

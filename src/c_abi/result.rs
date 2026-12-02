@@ -764,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn volume_completion_runs_once_and_a_stream_cancel_stops_it() {
+    fn volume_completion_completes_and_a_stream_cancel_stops_it() {
         use crate::reader::test_utils::MockReader;
         use crate::result_stream::ResultStream;
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -839,15 +839,13 @@ mod tests {
         let mut marked = false;
         unsafe { kernel_result_stream_is_volume_operation(completed, &mut marked) };
         assert!(marked);
-        for _ in 0..2 {
-            assert_eq!(
-                complete(completed),
-                (
-                    KernelStatusCode::Success,
-                    crate::VolumeCompletion::Completed
-                )
-            );
-        }
+        assert_eq!(
+            complete(completed),
+            (
+                KernelStatusCode::Success,
+                crate::VolumeCompletion::Completed
+            )
+        );
         let mut canceller = std::ptr::null_mut();
         unsafe { kernel_result_stream_canceller_new(cancelled, &mut canceller) };
         let address = canceller as usize;

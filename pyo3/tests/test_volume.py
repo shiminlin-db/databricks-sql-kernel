@@ -103,9 +103,7 @@ def test_get_writes_the_downloaded_file(tmp_path, asynchronous):
     destination = tmp_path / "file"
     with volume_api("GET", str(destination)) as (session, _):
         stmt = statement(session)
-        # Dropping the submitted handle would stop its transfer, so keep it.
-        submitted = stmt.submit() if asynchronous else None
-        result = submitted.await_result() if asynchronous else stmt.execute()
+        result = stmt.submit().await_result() if asynchronous else stmt.execute()
         assert result.is_volume_operation
         outcome = result.complete_volume_operation([str(tmp_path)], False)
         assert outcome == k.VolumeCompletion.Completed

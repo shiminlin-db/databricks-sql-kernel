@@ -153,6 +153,7 @@ pub(crate) fn store_error(err: Error) {
             message.push_str("error_code=");
             message.push_str(ec);
         }
+        let local = err.local_error.as_deref();
         *last = LastError {
             code: Some(err.code),
             message: Some(to_cstring_lossy(&message)),
@@ -162,15 +163,8 @@ pub(crate) fn store_error(err: Error) {
             retryable: err.retryable,
             query_id: err.query_id.as_deref().map(to_cstring_lossy),
             error_code: err.error_code.as_deref().map(to_cstring_lossy),
-            local_os_error: err
-                .local_error
-                .as_ref()
-                .and_then(|local| local.raw_os_error)
-                .unwrap_or(0),
-            local_path: err
-                .local_error
-                .as_ref()
-                .map(|local| to_cstring_lossy(&local.path)),
+            local_os_error: local.and_then(|local| local.raw_os_error).unwrap_or(0),
+            local_path: local.map(|local| to_cstring_lossy(&local.path)),
         };
     });
 }

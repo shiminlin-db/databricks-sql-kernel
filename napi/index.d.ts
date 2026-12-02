@@ -900,9 +900,8 @@ export declare class AsyncResultHandle {
   get isVolumeOperation(): boolean
   /**
    * Runs the file transfer for a Volume PUT, GET or REMOVE result. Call
-   * before fetching; the instruction row stays readable. Keep the parent
-   * `AsyncStatement` open until the transfer finishes: cancelling, closing
-   * or collecting it stops the transfer.
+   * before fetching; the instruction row stays readable. Cancelling or
+   * closing the parent `AsyncStatement` stops the transfer.
    */
   completeVolumeOperation(allowedPaths: Array<string>, removeNotFoundIsSuccess: boolean): Promise<VolumeCompletion>
   /**
