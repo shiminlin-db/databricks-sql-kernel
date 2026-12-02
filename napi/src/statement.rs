@@ -735,17 +735,19 @@ mod tests {
                 let complete = handle.complete_volume_operation(roots, true);
                 tokio::time::timeout(limit, async { tokio::join!(complete, stop).0 }).await
             } else {
-                let statement = connection
-                    .execute_statement("GET".into(), None)
+                let execution = connection
+                    .execute_statement_cancellable("GET".into(), None)
                     .await
                     .unwrap();
+                let statement = execution.result().await.unwrap();
                 assert!(statement.is_volume_operation());
                 let stop = async {
                     requested().await;
                     if close {
                         statement.close().await.unwrap();
                     } else {
-                        statement.cancel().await.unwrap();
+                        // Cancelling the finished execution still stops the transfer.
+                        execution.cancel().await.unwrap();
                     }
                 };
                 let complete = statement.complete_volume_operation(roots, true);
