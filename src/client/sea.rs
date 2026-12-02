@@ -669,7 +669,7 @@ impl SeaRestTransport {
         session_id: &str,
         sql: &str,
         scalar: &ExecuteParams,
-        parameter_sets: &[StatementParameterSet],
+        params: &ExecutionParams,
         request_type: RequestType,
         metadata_operation: Option<MetadataOperation>,
     ) -> Result<ExecuteResponse> {
@@ -682,7 +682,7 @@ impl SeaRestTransport {
             ),
             Some(SessionRoute::Realtime { .. }) => (None, None),
         };
-        let compression = if scalar
+        let compression = if params
             .lz4_compression
             .unwrap_or(self.config.lz4_compression_enabled)
         {
@@ -745,7 +745,7 @@ impl SeaRestTransport {
 
         let request_body = BatchRequest {
             statement: request_body,
-            parameter_sets,
+            parameter_sets: &params.parameter_sets,
         };
         let request = builder.json(&request_body).build().map_err(|e| {
             Error::invalid_argument().message(format!("Failed to build request: {e}"))
@@ -833,7 +833,7 @@ impl SeaRestTransport {
                 session_id,
                 sql,
                 &params.scalar,
-                &params.parameter_sets,
+                params,
                 request.request_type,
                 request.metadata_operation,
             )
@@ -1323,7 +1323,7 @@ impl Transport for SeaRestTransport {
             session_id,
             sql,
             &scalar,
-            &params.parameter_sets,
+            params,
             RequestType::ExecuteStatement,
             None,
         )
@@ -1352,7 +1352,7 @@ impl Transport for SeaRestTransport {
                 session_id,
                 sql,
                 &params.scalar,
-                &params.parameter_sets,
+                params,
                 RequestType::ExecuteStatement,
                 None,
             )

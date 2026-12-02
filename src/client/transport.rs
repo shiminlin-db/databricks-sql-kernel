@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct ExecutionParams {
     pub scalar: ExecuteParams,
     pub parameter_sets: Vec<StatementParameterSet>,
+    pub lz4_compression: Option<bool>,
 }
 
 // ─── Transport-shared config ────────────────────────────────────────
