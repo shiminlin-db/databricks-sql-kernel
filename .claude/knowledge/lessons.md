@@ -1,9 +1,9 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-02 -->
 
 ## Public API and bindings
-- L-0001 (4×, #250 #184 #372): Preserve public Rust compatibility: non-exhaustive structs need external builders, public enums need fallback arms, and breaking 1.x type changes require a major release.
+- L-0001 (5×, #479 #250 #184): Preserve public Rust compatibility: non-exhaustive structs need external builders, enums need fallback arms. Never add fields to exhaustive 1.x types; route new data through crate-private carriers or flattened private envelopes.
 - L-0002 (2×, #246 #248): At FFI boundaries, define empty versus absent explicitly. Validate coupled config values together before mutating state, and test null/empty inputs.
 - L-0003 (2×, #247 #361): napi Rust identifiers determine published TypeScript names; choose cross-binding spelling before release and sync generated index.d.ts when Rust docs or defaults change.
 - L-0004 (1×, #262): Use napi u32 for JS-number duration/size options, widen inside Rust, and document its range; u64/usize expose BigInt and differ from Python/C.
@@ -49,13 +49,17 @@
 - L-0040 (2×, #401): Parse large responses from bytes and borrow attachments instead of UTF-8/string/Vec copies. Test escaped JSON too, since it exercises the owned deserializer path.
 - L-0041 (1×, #380): SEA DELETE /api/2.0/sql/sessions/{id} requires warehouse_id in the query; omitting it returns 400 and leaks the session until idle expiry.
 - L-0042 (1×, #436): Enforce explicit CloudFetch opt-out on response paths too; reject external links consistently on first and continuation pages when the server violates the disabled capability.
+- L-0123 (1×, #516): Encode a NULL inside native parameter sets as VOID with no value so it takes other sets' column type; ordinary statements keep STRING NULLs. Assert the serialized JSON, including all-NULL columns.
+- L-0124 (1×, #505): Validate user-supplied URLs on the trimmed raw text (backslash is a path separator; reject paths beyond one trailing slash) and edit the original string; url::Url reserialization normalizes hosts and changes cache keys.
+- L-0125 (1×, #485): In revocation checks, a trust anchor matches a configured root by subject plus SPKI, not issuer==subject. Fetch CRL/OCSP/AIA only for verified-path certificates; test appended certificates' URLs get no requests.
+- L-0126 (1×, #485): Disable TLS session resumption whenever a security check lives in the rustls server certificate verifier; resumed handshakes skip the verifier.
 
 ## Async lifecycle and FFI
 - L-0043 (4×, #261 #299 #300): Provide best-effort Drop cleanup as well as explicit close. Recover poisoned cleanup locks and retain identifiers after failed close RPCs so idempotent cleanup can retry.
 - L-0044 (2×, #277): At the C ABI, copy !Send pointer inputs before spawning futures on owned runtime workers; block foreign caller threads on a channel, never Runtime::block_on.
 - L-0045 (1×, #277): Pin a host-loaded module while detached runtime threads can execute its code, and check/log module-pin failure rather than silently allowing unsafe unload.
 - L-0046 (2×, #297 #413): Store an appropriate runtime Handle instead of using ambient tokio::spawn from bindings/Drop. Process-shared objects need a process-lifetime runtime, not a session runtime.
-- L-0047 (3×, #326 #329 #413): Build every kernel runtime with util::runtime stack sizing: preserve a larger host RUST_MIN_STACK while applying the 2 MiB floor. Cache successful shared-runtime creation, not failure.
+- L-0047 (5×, #510 #509 #413): Build every kernel/ADBC/pyo3/napi-owned runtime via util::runtime: keep larger host RUST_MIN_STACK over the 2 MiB floor, add the SIGPIPE-blocking on_thread_start hook (test worker and blocking threads). Cache success, not failure.
 - L-0048 (2×, #312 #374): Do not form whole-allocation &mut references for concurrent FFI handles. Use shared references/interior mutability or project raw pointers to specific fields before borrowing.
 - L-0049 (1×, #312): Dropping an awaited future bounds caller waiting, not a spawned task or its network request. Wire cancellation into the underlying work or document deferred reclamation.
 - L-0050 (2×, #322): Publish provider-level terminal errors and wake all waiters even before per-chunk state exists; deliver already-ready in-order chunks before surfacing the terminal failure.
@@ -72,6 +76,8 @@
 - L-0061 (1×, #466): Coalesce requests without holding locks across network calls: key attempts, share same-key errors/results, recheck after different-key waits, and detach work from individual waiter cancellation.
 - L-0062 (1×, #431): A non-consuming peek buffers errors as well as data for the next read. Test one-shot-error-then-EOF; optional enrichment must not silently turn server success into execution failure.
 - L-0063 (1×, #451): Cached terminal ExecuteResponse payloads must be complete and take-once. Clear on error, close, Drop, owner release, timeout and fresh status polls; document how terminal observations retain inline results.
+- L-0127 (1×, #479): Keep client-derived cached values (e.g. batch num_modified_rows) when a fresh server status arrives; test status polls both before and after materialization.
+- L-0128 (1×, #485): When a sync callback (e.g. rustls verifier) must block inside async work, use one shared deadline for the whole operation, block_in_place only on multi-thread runtimes, and document the current_thread stall.
 
 ## Arrow results and metadata
 - L-0064 (2×, #301 #373): Empty catalog/pattern semantics vary by metadata operation; test short-circuit ordering and avoid turning an empty request into catalog=None (all catalogs). GetFunctions accepts meaningful empty catalogs.
@@ -109,6 +115,7 @@
 - L-0092 (2×, #333 #429): Keep required checks always present. Compute path changes from BASE...HEAD with full history and include standalone workspaces plus their root path dependencies.
 - L-0093 (1×, #429): repository_dispatch 204 only acknowledges delivery. Sender-owned checks need cancellation/failure completion and stale-check expiry; list check runs with filter: all.
 - L-0094 (2×, #411 #412 #473): Regenerate dependency pins on the normal toolchain with a healthy registry. Inspect every lockfile for unrelated downgrades/checksum drift and validate locked builds.
+- L-0129 (1×, #485): Platform-gated code (cfg(windows) etc.) needs a CI job on that platform running clippy and every gated test module; on Windows use pwsh, since Git Bash's coreutils link shadows MSVC link.exe.
 
 ## Review follow-up [phase=review,followup]
 - L-0095 (1×, #257): Before claiming a review finding is already fixed or a symbol exists, reread HEAD and cite its current lines; remembered or partial source reads waste review rounds.
