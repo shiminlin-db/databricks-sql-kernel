@@ -21,7 +21,7 @@ layout, or npm publishing. Pure-kernel changes go in the root
   `completeVolumeOperation(allowedPaths, removeNotFoundIsSuccess)` to run the
   file transfer for a Volume `PUT`, `GET` or `REMOVE`. Local file errors carry
   `localOsError`, `localErrorKind` and `localPath`. `socketTimeoutMs` also sets
-  the transfer idle limit; `0` sets no limit.
+  the transfer idle limit.
 
 ### Changed
 

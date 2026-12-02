@@ -684,7 +684,7 @@ fn build_http_config(options: &mut ConnectionOptions) -> HttpConfig {
     if let Some(ms) = options.socket_timeout_ms {
         let timeout = std::time::Duration::from_millis(u64::from(ms));
         http.request_timeout = timeout;
-        http.storage_read_timeout = (ms != 0).then_some(timeout);
+        http.storage_read_timeout = Some(timeout);
     }
     http
 }
@@ -937,7 +937,6 @@ mod tests {
         use std::time::Duration;
         for (socket_timeout_ms, storage) in [
             (None, Some(Duration::from_secs(900))),
-            (Some(0), None),
             (Some(1500), Some(Duration::from_millis(1500))),
         ] {
             let mut options = base();
