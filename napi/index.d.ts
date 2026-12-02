@@ -624,7 +624,8 @@ export interface ConnectionOptions {
    * before the request errors out. Maps onto the kernel
    * [`HttpConfig::request_timeout`] (the internal reqwest
    * `Client::timeout`). It is also the idle limit for Volume file
-   * transfers, where `0` sets no limit; omitted keeps the 15-minute default.
+   * transfers. `0` keeps the SQL request default and sets no idle limit;
+   * omitted keeps the 15-minute idle default.
    *
    * Omitted ⇒ kernel default (120 000 ms / 120 s). Napi-rs
    * serialises `u32` as JS `number`; the largest representable value

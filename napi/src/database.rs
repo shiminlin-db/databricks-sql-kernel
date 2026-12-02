@@ -467,7 +467,8 @@ pub struct ConnectionOptions {
     /// before the request errors out. Maps onto the kernel
     /// [`HttpConfig::request_timeout`] (the internal reqwest
     /// `Client::timeout`). It is also the idle limit for Volume file
-    /// transfers, where `0` sets no limit; omitted keeps the 15-minute default.
+    /// transfers. `0` keeps the SQL request default and sets no idle limit;
+    /// omitted keeps the 15-minute idle default.
     ///
     /// Omitted ⇒ kernel default (120 000 ms / 120 s). Napi-rs
     /// serialises `u32` as JS `number`; the largest representable value
@@ -681,10 +682,15 @@ fn build_http_config(options: &mut ConnectionOptions) -> HttpConfig {
     // Per-connection socket read timeout. Maps onto the kernel's
     // `request_timeout` (the reqwest `Client::timeout`). Omitted ⇒ kernel
     // default (120 s).
-    if let Some(ms) = options.socket_timeout_ms {
-        let timeout = std::time::Duration::from_millis(u64::from(ms));
-        http.request_timeout = timeout;
-        http.storage_read_timeout = Some(timeout);
+    match options.socket_timeout_ms {
+        // No timeout: SQL requests keep the default, and transfers have no idle limit.
+        Some(0) => http.storage_read_timeout = None,
+        Some(ms) => {
+            let timeout = std::time::Duration::from_millis(u64::from(ms));
+            http.request_timeout = timeout;
+            http.storage_read_timeout = Some(timeout);
+        }
+        None => {}
     }
     http
 }
@@ -935,14 +941,21 @@ mod tests {
     #[test]
     fn socket_timeout_also_limits_volume_transfers() {
         use std::time::Duration;
-        for (socket_timeout_ms, storage) in [
-            (None, Some(Duration::from_secs(900))),
-            (Some(1500), Some(Duration::from_millis(1500))),
+        let default = build_http_config(&mut base()).request_timeout;
+        let limit = Duration::from_millis(1500);
+        for (socket_timeout_ms, request, storage) in [
+            (None, default, Some(Duration::from_secs(900))),
+            (Some(0), default, None),
+            (Some(1500), limit, Some(limit)),
         ] {
             let mut options = base();
             options.socket_timeout_ms = socket_timeout_ms;
             let http = build_http_config(&mut options);
-            assert_eq!(http.storage_read_timeout, storage, "{socket_timeout_ms:?}");
+            assert_eq!(
+                (http.request_timeout, http.storage_read_timeout),
+                (request, storage),
+                "{socket_timeout_ms:?}"
+            );
         }
     }
 
