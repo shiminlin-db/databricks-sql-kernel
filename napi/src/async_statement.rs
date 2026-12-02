@@ -457,7 +457,8 @@ impl Drop for AsyncStatement {
 /// post-close contract.
 #[napi]
 pub struct AsyncResultHandle {
-    /// Emptied by the parent's `close()`, unless a fetch holds it then.
+    /// Emptied by the parent's `close()`, unless a fetch or a Volume transfer
+    /// holds it then.
     inner: Arc<ResultSlot>,
     schema: SchemaRef,
     statement_id: String,

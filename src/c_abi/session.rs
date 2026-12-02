@@ -161,7 +161,7 @@ pub struct KernelSessionConfig {
     /// keeps [`HttpConfig::default`]'s 120-second timeout.
     request_timeout: Option<Duration>,
     /// Volume transfer idle limit (populated by `..._set_storage_read_timeout`).
-    /// `None` keeps the kernel default; `Some(None)` sets no limit.
+    /// `None` keeps the kernel default; `Some(Duration::ZERO)` sets no limit.
     storage_read_timeout: Option<Duration>,
     /// Maximum idle connections retained per host. `None` keeps the kernel
     /// default; populated by `..._set_max_connections`.

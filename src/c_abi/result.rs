@@ -812,6 +812,7 @@ mod tests {
             None,
             Default::default(),
             None,
+            rt.handle().clone(),
         ));
         let [completed, cancelled] = ["object", "slow"].map(|route| {
             let batch = batch(route);
