@@ -362,7 +362,7 @@ impl ExecutedStatement {
             inner.exec.result_stream_mut(),
             allowed_paths,
             remove_not_found_is_success,
-            input_bytes.map(|bytes| bytes.to_vec()),
+            input_bytes,
         )
     }
 

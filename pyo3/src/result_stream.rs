@@ -25,6 +25,7 @@ use databricks_sql_kernel::ResultStream as KResultStream;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use std::sync::Arc;
+use tokio_util::bytes::Bytes;
 
 /// Python-facing borrowed result stream.
 #[pyclass(name = "ResultStream")]
@@ -56,7 +57,7 @@ pub(crate) fn complete_volume(
     stream: &mut KResultStream,
     allowed_paths: Vec<String>,
     remove_not_found_is_success: bool,
-    input_bytes: Option<Vec<u8>>,
+    input_bytes: Option<PyBackedBytes>,
 ) -> PyResult<VolumeCompletion> {
     let options = databricks_sql_kernel::VolumeOptions::new(
         allowed_paths.into_iter().map(Into::into).collect(),
@@ -65,7 +66,8 @@ pub(crate) fn complete_volume(
     let outcome = run_kernel_interruptible!(
         py,
         runtime,
-        stream.complete_volume_operation(&options, input_bytes)
+        // The kernel reads the Python buffer in place instead of copying it.
+        stream.complete_volume_operation(&options, input_bytes.map(Bytes::from_owner))
     )?;
     Ok(match outcome {
         databricks_sql_kernel::VolumeCompletion::NotVolume => VolumeCompletion::NotVolume,
@@ -141,7 +143,7 @@ impl ResultStream {
             &mut inner.stream,
             allowed_paths,
             remove_not_found_is_success,
-            input_bytes.map(|bytes| bytes.to_vec()),
+            input_bytes,
         )
     }
 
